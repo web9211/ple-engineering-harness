@@ -1,0 +1,221 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { EventEmitter } from 'node:events';
+import { ProtocolSession } from '../src/protocol/session.js';
+
+class FakeWebSocket extends EventEmitter {
+  constructor() { super(); this.readyState = 1; this.OPEN = 1; this.sent = []; }
+  send(message) { this.sent.push(JSON.parse(message)); }
+}
+
+test('ProtocolSession correlates evaluator results with request IDs', async () => {
+  const ws = new FakeWebSocket();
+  const session = new ProtocolSession(ws, { type: 'task', protocol: 1, workdir: '/app', limits: {} });
+  const pending = session.exec('echo test', 10);
+  const request = ws.sent.at(-1);
+  assert.equal(request.type, 'exec');
+  ws.emit('message', Buffer.from(JSON.stringify({ type: 'result', id: request.id, exit_code: 0, output: 'test' })));
+  const result = await pending;
+  assert.equal(result.output, 'test');
+});
+
+test('ProtocolSession refuses empty commands and task-external HTTP URLs', async () => {
+  const ws = new FakeWebSocket();
+  const session = new ProtocolSession(ws, { type: 'task', protocol: 1, workdir: '/app', mcp_servers: [{ name: 'mcp', url: 'http://127.0.0.1:8000/mcp/' }] });
+  await assert.rejects(() => session.exec('  '), /Invalid command/);
+  await assert.rejects(() => session.http('https://example.com', 'POST', {}, '{}'), /not one of this task's MCP servers/);
+});
+
+
+test('ProtocolSession ignores non-object JSON frames without crashing', async () => {
+  const ws = new FakeWebSocket();
+  const session = new ProtocolSession(ws, { type: 'task', protocol: 1, limits: {} });
+  const pending = session.exec('echo safe', 10);
+  const request = ws.sent.at(-1);
+
+  assert.doesNotThrow(() => ws.emit('message', Buffer.from('null')));
+  assert.doesNotThrow(() => ws.emit('message', Buffer.from('"not an object"')));
+  assert.doesNotThrow(() => ws.emit('message', Buffer.from('[]')));
+
+  ws.emit('message', Buffer.from(JSON.stringify({
+    type: 'result', id: request.id, ok: true, output: 'safe'
+  })));
+
+  assert.equal((await pending).output, 'safe');
+});
+
+test('ProtocolSession aborts pending requests immediately on WebSocket error', async () => {
+  const ws = new FakeWebSocket();
+  const session = new ProtocolSession(ws, { type: 'task', protocol: 1, limits: {} });
+  const pending = session.exec('echo test', 60);
+  const rejection = assert.rejects(pending, /transport failed/);
+
+  ws.emit('error', new Error('transport failed'));
+
+  await rejection;
+  assert.equal(session.abortController.signal.aborted, true);
+  assert.match(session.abortController.signal.reason.message, /transport failed/);
+  assert.equal(session.pending.size, 0);
+});
+
+test('ProtocolSession sends only one done frame after repeated cancellation', async () => {
+  const ws = new FakeWebSocket();
+  const session = new ProtocolSession(ws, { type: 'task', protocol: 1, limits: {} });
+  const pending = session.exec('echo test', 60);
+  const rejection = assert.rejects(pending, /Task cancelled/);
+
+  const cancel = Buffer.from(JSON.stringify({ type: 'cancel', reason: 'evaluator stop' }));
+  ws.emit('message', cancel);
+  ws.emit('message', cancel);
+
+  await rejection;
+  assert.equal(ws.sent.filter((frame) => frame.type === 'done').length, 1);
+  assert.equal(session.abortController.signal.aborted, true);
+});
+
+test('ProtocolSession ignores binary evaluator frames without resolving pending requests', async () => {
+  const ws = new FakeWebSocket();
+  const session = new ProtocolSession(ws, { type: 'task', protocol: 1, limits: {} });
+  const pending = session.exec('echo binary', 10);
+  const request = ws.sent.at(-1);
+
+  ws.emit('message', Buffer.from(JSON.stringify({
+    type: 'result', id: request.id, output: 'wrong'
+  })), true);
+
+  assert.equal(session.pending.size, 1);
+
+  ws.emit('message', Buffer.from(JSON.stringify({
+    type: 'result', id: request.id, output: 'correct'
+  })), false);
+
+  assert.equal((await pending).output, 'correct');
+});
+
+test('ProtocolSession rejects unpaired surrogates in outgoing payloads', async () => {
+  const ws = new FakeWebSocket();
+  const session = new ProtocolSession(ws, { type: 'task', protocol: 1, limits: {} });
+  const invalid = String.fromCharCode(0xD800);
+
+  await assert.rejects(
+    () => session.exec('echo ' + invalid, 10),
+    /unpaired Unicode surrogate/
+  );
+
+  assert.equal(session.pending.size, 0);
+  assert.equal(ws.sent.length, 0);
+});
+
+test('ProtocolSession ignores incoming JSON containing unpaired surrogates', async () => {
+  const ws = new FakeWebSocket();
+  const session = new ProtocolSession(ws, { type: 'task', protocol: 1, limits: {} });
+  const pending = session.exec('echo unicode', 10);
+  const request = ws.sent.at(-1);
+  const invalid = String.fromCharCode(0xD800);
+
+  ws.emit('message', Buffer.from(JSON.stringify({
+    type: 'result', id: request.id, output: invalid
+  })));
+
+  assert.equal(session.pending.size, 1);
+
+  ws.emit('message', Buffer.from(JSON.stringify({
+    type: 'result', id: request.id, output: 'valid'
+  })));
+
+  assert.equal((await pending).output, 'valid');
+});
+
+test('ProtocolSession prevents fields from overriding one-way frame type', () => {
+  const ws = new FakeWebSocket();
+  const session = new ProtocolSession(ws, { type: 'task', protocol: 1, limits: {} });
+
+  assert.equal(session.sendOneWay('log', { type: 'done', text: 'test' }), true);
+  assert.equal(ws.sent.at(-1).type, 'log');
+});
+
+
+test('ProtocolSession rejects literal and encoded dot segments before sending HTTP requests', async () => {
+  const ws = new FakeWebSocket();
+  const session = new ProtocolSession(ws, {
+    type: 'task',
+    protocol: 1,
+    limits: {},
+    mcp_servers: [{ name: 'mcp', url: 'http://127.0.0.1:8000/mcp/' }],
+  });
+
+  session.request = async () => {
+    throw new Error('Unexpected protocol request');
+  };
+
+  for (const path of [
+    '/mcp/../admin',
+    '/mcp/./tools',
+    '/mcp/%2e%2e/admin',
+    '/mcp/%2e/tools',
+    '/mcp/%2E./admin',
+  ]) {
+    await assert.rejects(
+      () => session.http(`http://127.0.0.1:8000${path}`),
+      /unsafe path/
+    );
+  }
+
+  assert.equal(ws.sent.length, 0);
+});
+
+test('ProtocolSession still permits safe URLs under the configured MCP path', async () => {
+  const ws = new FakeWebSocket();
+  const session = new ProtocolSession(ws, {
+    type: 'task',
+    protocol: 1,
+    limits: {},
+    mcp_servers: [{ name: 'mcp', url: 'http://127.0.0.1:8000/mcp/' }],
+  });
+
+  let captured;
+  session.request = async (payload) => {
+    captured = payload;
+    return { status: 200, headers: {}, body_b64: '' };
+  };
+
+  const result = await session.http(
+    'http://127.0.0.1:8000/mcp/tools?mode=list'
+  );
+
+  assert.equal(captured.type, 'http');
+  assert.equal(captured.url, 'http://127.0.0.1:8000/mcp/tools?mode=list');
+  assert.equal(result.status, 200);
+});
+
+test('ProtocolSession refuses requests immediately after WebSocket closure', async () => {
+  const ws = new FakeWebSocket();
+  const session = new ProtocolSession(ws, { type: 'task', protocol: 1, limits: {} });
+  session.closed = true;
+  ws.readyState = 3;
+
+  await assert.rejects(() => session.exec('echo closed', 10), /WebSocket is not open/);
+  assert.equal(ws.sent.length, 0);
+  assert.equal(session.pending.size, 0);
+});
+
+test('ProtocolSession stops waiting for an in-flight slot after disconnect', async () => {
+  const ws = new FakeWebSocket();
+  const session = new ProtocolSession(ws, { type: 'task', protocol: 1, limits: {} });
+
+  for (let index = 0; index < 8; index++) {
+    session.pending.set(`occupied-${index}`, {});
+  }
+
+  const pending = session.exec('echo waiting', 10);
+  const rejection = assert.rejects(pending, /WebSocket is not open/);
+
+  setTimeout(() => {
+    session.closed = true;
+    ws.readyState = 3;
+  }, 10);
+
+  await rejection;
+  assert.equal(ws.sent.length, 0);
+  session.pending.clear();
+});

@@ -1,0 +1,166 @@
+import { PLAN_TOOL } from './prompt.js';
+import { log } from '../utils/log.js';
+
+const PLAN_TOOL_DESCRIPTION = 'Add or update a deliverable authorization. Quote evidence from the exact task instruction or extracted source content.';
+const PLAN_TOOL_SCHEMA = {
+  type: 'object', additionalProperties: false,
+  properties: {
+    summary: { type: 'string' },
+    deliverables: { type: 'array', items: {
+      type: 'object', additionalProperties: false,
+      properties: { path: { type: 'string' }, action: { type: 'string', enum: ['create', 'modify', 'delete'] }, evidence: { type: 'string' } },
+      required: ['path', 'action', 'evidence'],
+    } },
+    source_of_truth: { type: 'array', items: { type: 'string' } },
+    risks: { type: 'array', items: { type: 'string' } },
+  },
+  required: ['summary', 'deliverables', 'source_of_truth', 'risks'],
+};
+
+const baseTools = [
+  {
+    type: 'function', function: {
+      name: 'exec', description: 'Run a shell command in the task container at its working directory. Commands execute in a fresh shell inside the task workspace. Use for inspection and calculations; never copy or rewrite task inputs. The post-command guard detects unauthorized changes but cannot roll them back.',
+      parameters: { type: 'object', properties: { command: { type: 'string' }, timeout_sec: { type: 'integer', minimum: 1, maximum: 600 } }, required: ['command'], additionalProperties: false },
+    },
+  },
+  {
+    type: 'function', function: {
+      name: 'read_file', description: 'Read a regular file from the task container. Returns decoded UTF-8 preview when possible; for binary files it returns a safe text summary. Read limit is 10 MB.',
+      parameters: { type: 'object', properties: { path: { type: 'string' } }, required: ['path'], additionalProperties: false },
+    },
+  },
+  {
+    type: 'function', function: {
+      name: 'write_file', description: 'Write UTF-8 content only to task-plan-authorized deliverable paths. The exact virtual path /tmp/ple-engineering-checks.json stores a bounded verification plan in harness memory and does not create a file. No other /tmp writes are allowed. Writes replace unless append=true.',
+      parameters: { type: 'object', properties: { path: { type: 'string' }, content: { type: 'string' }, append: { type: 'boolean' } }, required: ['path', 'content'], additionalProperties: false },
+    },
+  },
+  {
+    type: 'function', function: {
+      name: 'submit_task_plan', description: PLAN_TOOL_DESCRIPTION,
+      parameters: PLAN_TOOL_SCHEMA,
+    },
+  },
+];
+
+
+
+export function buildTools(mcpToolDefinitions = []) {
+  return [...baseTools, ...mcpToolDefinitions];
+}
+
+export function buildPlanningTools(_mcpToolDefinitions = []) {
+  // Task-provided MCP names, descriptions, schemas, and annotations
+  // are untrusted. Keep pre-authorization planning fail-closed.
+  const readFileTool = baseTools.find((tool) => tool.function.name === 'read_file');
+  return [readFileTool, PLAN_TOOL];
+}
+
+function normalizeReadPath(path, workdir) {
+  const value = cleanPath(path);
+  if (value.startsWith(`${workdir}/`)) {
+    const relative = value.slice(workdir.length + 1);
+    if (!relative || relative.split('/').includes('..')) throw new Error('Read path escapes task workspace');
+    return value;
+  }
+  if (!value.startsWith('/') && !value.split('/').includes('..')) return value;
+  throw new Error('Read path must stay inside the task workspace');
+}
+
+function cleanPath(path) {
+  return String(path || '').replace(/\\/g, '/').trim();
+}
+
+function isAllowedWorkspacePath(path, allowedEntries, workdir) {
+  const value = cleanPath(path);
+  const relative = value.startsWith(`${workdir}/`) ? value.slice(workdir.length + 1) : value.replace(/^\.\//, '');
+  if (!relative || relative.split('/').includes('..')) return false;
+  return allowedEntries.some((item) => item.path === relative && item.action !== 'delete');
+}
+
+function shellQuote(value) { return `'${String(value).replace(/'/g, `'\\''`)}'`; }
+
+async function assertNoSymlinkInWritePath(session, path) {
+  const workdir = String(session.workdir || '/app').replace(/\/+$/, '');
+  const relative = path.startsWith(`${workdir}/`) ? path.slice(workdir.length + 1) : path.replace(/^\.\//, '');
+  const segments = relative.split('/').filter(Boolean);
+  if (!segments.length || segments.some((part) => part === '.' || part === '..')) throw new Error('Write blocked: invalid or escaping path');
+  let current = workdir;
+  const checks = [`if [ -L ${shellQuote(workdir)} ]; then echo 'SYMLINK_WRITE_PATH'; exit 42; fi`];
+  for (const segment of segments) {
+    current += `/${segment}`;
+    checks.push(`if [ -L ${shellQuote(current)} ]; then echo 'SYMLINK_WRITE_PATH'; exit 42; fi`);
+  }
+  const result = await session.exec(checks.join('\n'), 30);
+  if (result.exit_code !== 0) throw new Error(`Write blocked: destination or a parent directory is a symlink (${path}).`);
+}
+
+export async function executeTool(name, args, context) {
+  const { session, mcpBridge } = context;
+  if (name === 'submit_task_plan') {
+    const validation = context.registerPlan(args);
+    return { ok: true, ...validation };
+  }
+  if (name === 'exec') {
+    if (typeof args.command !== 'string' || !args.command.trim()) throw new Error('exec requires a non-empty command');
+    const timeout = Math.min(600, Math.max(1, Number(args.timeout_sec || 120)));
+    const result = await session.exec(args.command, timeout);
+    const guard = await context.runGuard();
+    if (guard.unauthorized.length) {
+      return { ...result, workspace_guard: guard, notice: 'Unauthorized workspace changes were detected. No task-content backup is retained, so they were not automatically restored. Do not recreate source values from memory; recover only from an authoritative untouched copy, otherwise stop and report the task as unverified.' };
+    }
+    return result;
+  }
+  if (name === 'read_file') {
+    const safePath = normalizeReadPath(args.path, session.workdir);
+    const { buffer, size, truncated } = await session.readFile(safePath);
+    const ext = String(args.path).toLowerCase().split('.').pop();
+    if (['pdf', 'xlsx', 'xls', 'xlsm', 'docx', 'dxf', 'ifc', 'step', 'stp', 'iges', 'igs', 'png', 'jpg', 'jpeg', 'webp'].includes(ext)) {
+      const parsed = await context.parseFile(safePath, buffer);
+      return { path: safePath, size, truncated, text: parsed.text, parseError: parsed.parseError };
+    }
+    const text = buffer.toString('utf8');
+    return { path: safePath, size, truncated, content: text.slice(0, 25000) };
+  }
+  if (name === 'write_file') {
+    const path = cleanPath(args.path);
+    if (path === '/tmp/ple-engineering-checks.json') {
+      if (typeof context.setPhysicsPlan !== 'function') throw new Error('In-memory engineering-check storage is unavailable');
+      return context.setPhysicsPlan(String(args.content ?? ''));
+    }
+    if (!isAllowedWorkspacePath(path, context.allowedEntries, session.workdir)) {
+      throw new Error(`Write blocked: ${path} is not an authorized deliverable path. Update the task plan with an exact evidence quote first.`);
+    }
+    await assertNoSymlinkInWritePath(session, path);
+    const result = await session.writeFile(path, String(args.content ?? ''), Boolean(args.append));
+    const guard = await context.runGuard();
+    return { ...result, workspace_guard: guard };
+  }
+  if (name.startsWith('mcp__')) {
+    if (!mcpBridge) throw new Error('No task MCP bridge is available');
+    const result = await mcpBridge.call(name, args);
+    const guard = await context.runGuard();
+    return { result, workspace_guard: guard };
+  }
+  log.warn('Unknown model tool requested', { name });
+  throw new Error(`Unknown tool: ${name}`);
+}
+
+export function toolResultMessage(toolCallId, result) {
+  let serialized;
+  try {
+    serialized = JSON.stringify(result);
+    if (typeof serialized !== "string") serialized = "null";
+  } catch {
+    serialized = JSON.stringify({ ok: false, error: "Tool result could not be serialized." });
+  }
+  if (serialized.length > 30000) {
+    serialized = JSON.stringify({
+      truncated: true,
+      notice: "Tool result exceeded the 30000-character context limit; preview only.",
+      preview: serialized.slice(0, 28000),
+    });
+  }
+  return { role: "tool", tool_call_id: toolCallId, content: serialized };
+}

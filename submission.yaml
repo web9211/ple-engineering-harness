@@ -1,0 +1,9 @@
+name: ple-engineering-harness
+model_api: google-cloud/gpt-oss-120b
+install: cd {src} && npm ci --omit=dev --no-audit --no-fund
+serve: node {src}/serve.mjs
+env:
+  LOG_LEVEL: "info"
+  MAX_AGENT_TURNS: "48"
+  MODEL_MAX_TOKENS: "32000"
+  ENABLE_OCR: "0"

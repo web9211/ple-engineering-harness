@@ -1,0 +1,207 @@
+import { SYSTEM_PROMPT, PLAN_TOOL, buildTaskPrompt } from './prompt.js';
+import { buildTools, buildPlanningTools, executeTool, toolResultMessage } from './tools.js';
+import { validatePlan } from '../workspace/snapshot.js';
+import { extractFileContent } from '../parsers/index.js';
+import { log } from '../utils/log.js';
+
+export function parseArguments(raw) {
+  let value;
+  if (raw && typeof raw === "object") {
+    value = raw;
+  } else {
+    try { value = JSON.parse(String(raw === undefined ? "{}" : raw)); }
+    catch { throw new Error("Tool arguments were not valid JSON: " + String(raw).slice(0, 500)); }
+  }
+  if (!value || typeof value !== "object" || Array.isArray(value)
+      || (Object.getPrototypeOf(value) !== Object.prototype && Object.getPrototypeOf(value) !== null)) {
+    throw new Error("Tool arguments must be a JSON object");
+  }
+  return value;
+}
+
+export class AgentLoop {
+  constructor({ model, session, config, discovery, baseline, mcpBridge }) {
+    this.model = model;
+    this.session = session;
+    this.config = config;
+    this.discovery = discovery;
+    this.baseline = baseline;
+    this.mcpBridge = mcpBridge;
+    this.allowedEntries = [];
+    this.physicsCheckPlan = null;
+    const mcpToolDefinitions = mcpBridge?.listToolDefinitions() || [];
+    this.tools = buildTools(mcpToolDefinitions);
+    this.planningTools = buildPlanningTools(mcpToolDefinitions);
+    this.messages = [
+      { role: 'system', content: SYSTEM_PROMPT },
+      { role: 'user', content: buildTaskPrompt(session.task, discovery) },
+    ];
+    this.turns = 0;
+    this.toolCalls = 0;
+    this.planAccepted = false;
+    this.latestSummary = 'The task began, but no deliverable summary has been produced.';
+    this.planSummary = '';
+  }
+
+  registerPlan = (plan) => {
+    const validation = validatePlan(plan, this.session.task.instruction, this.discovery.parsedFiles, this.baseline, this.session.workdir);
+    const existing = new Map(this.allowedEntries.map((item) => [item.path, item]));
+    for (const item of validation.approved) existing.set(item.path, item);
+    this.allowedEntries = [...existing.values()];
+    this.planAccepted = this.allowedEntries.length > 0;
+    this.planSummary = String(plan.summary || this.planSummary).slice(0, 2000);
+    log.info('Task plan processed', { approved: validation.approved.length, rejected: validation.rejected.length });
+    return { ok: this.planAccepted, approved: validation.approved, rejected: validation.rejected, active_allowed_count: this.allowedEntries.length };
+  };
+
+  setPhysicsPlan = (content) => {
+    if (Buffer.byteLength(content, 'utf8') > 100_000) throw new Error('Engineering-check plan exceeds the 100 KB in-memory limit');
+    let plan;
+    try { plan = JSON.parse(content); }
+    catch { throw new Error('Engineering-check plan must be valid JSON'); }
+    if (!plan || typeof plan !== 'object' || Array.isArray(plan) || !Array.isArray(plan.checks)) {
+      throw new Error('Engineering-check plan must contain a checks array');
+    }
+    if (plan.checks.length > 100) throw new Error('Engineering-check plan exceeds the 100-check limit');
+    this.physicsCheckPlan = plan;
+    return { ok: true, stored_in_memory: true, check_count: plan.checks.length };
+  };
+
+  async runGuard() {
+    const { enforceWorkspaceGuard } = await import('../workspace/snapshot.js');
+    return await enforceWorkspaceGuard(this.session, this.baseline, this.allowedEntries);
+  }
+
+  async parseFile(path, buffer) {
+    return await extractFileContent(path, buffer, { maxChars: this.config.maxFileContextChars * 2, enableOcr: this.config.enableOcr });
+  }
+
+  async #callTools(message, { allowPlanOnly = false } = {}) {
+    if (!Array.isArray(message.tool_calls)) {
+      throw new Error('Model returned malformed tool_calls');
+    }
+    const callIds = new Set();
+    for (const call of message.tool_calls) {
+      if (!call || typeof call !== 'object' || Array.isArray(call)
+          || typeof call.id !== 'string' || !call.id.trim()) {
+        throw new Error('Model returned a tool call without a valid correlation ID');
+      }
+      if (callIds.has(call.id)) {
+        throw new Error('Model returned duplicate tool-call IDs');
+      }
+      callIds.add(call.id);
+    }
+
+    const toolCallLimit = this.config.maxAgentTurns * 4;
+    for (const call of message.tool_calls) {
+      if (this.session.cancelled) break;
+      const name = call.function?.name;
+      let result;
+
+      if (this.toolCalls >= toolCallLimit) {
+        result = { ok: false, error: 'Tool-call budget reached; this call was not executed.' };
+      } else {
+        this.toolCalls++;
+        try {
+          if (!call.function || typeof call.function !== 'object' || Array.isArray(call.function)
+              || typeof name !== 'string' || !name.trim()) {
+            throw new Error('Tool call has an invalid function name or definition');
+          }
+          if (allowPlanOnly && !this.planningTools.some((tool) => tool.function?.name === name)) {
+            throw new Error('Tool is not available during the planning phase');
+          }
+          const args = parseArguments(call.function.arguments);
+          if (name === 'submit_task_plan') result = this.registerPlan(args);
+          else {
+            result = await executeTool(name, args, {
+              session: this.session,
+              mcpBridge: this.mcpBridge,
+              allowedEntries: this.allowedEntries,
+              registerPlan: this.registerPlan,
+              runGuard: this.runGuard,
+              parseFile: this.parseFile.bind(this),
+              setPhysicsPlan: this.setPhysicsPlan,
+            });
+            if (result?.workspace_guard?.unauthorized?.length) {
+              result.warning = `CRITICAL: unauthorized workspace changes detected and not restored: ${result.workspace_guard.unauthorized.map((item) => item.path).join(', ')}. Recover only from an authoritative untouched copy; otherwise stop and report the task as unverified.`;
+            }
+          }
+        } catch (error) {
+          if (
+            this.session.closed ||
+            this.session.cancelled ||
+            this.session.doneSent ||
+            this.session.abortController.signal.aborted
+          ) {
+            throw error;
+          }
+          result = { ok: false, error: error.message };
+          log.warn('Agent tool call failed', { tool: name, error_type: error?.name || 'Error' });
+        }
+      }
+      this.session.log(`tool ${name}: ${result?.error || result?.ok === false ? 'failed' : 'completed'}`);
+      this.messages.push(toolResultMessage(call.id, result));
+    }
+  }
+
+  async #runUntilIdle(maxTurns, { allowPlanOnly = false, reserveSec = 0 } = {}) {
+    let idle = false;
+    for (let turn = 0; turn < maxTurns && !this.session.cancelled; turn++) {
+      const remaining = this.session.remainingTimeSec();
+      if (remaining != null && remaining <= reserveSec + 5) {
+        this.session.log(`Agent turn stopped to preserve ${reserveSec}s for verification and final reporting.`);
+        break;
+      }
+      this.turns++;
+      const availableTools = allowPlanOnly ? this.planningTools : this.tools;
+      const requestTimeoutMs = remaining == null ? this.config.modelTimeoutMs : Math.max(1000, Math.min(this.config.modelTimeoutMs, (remaining - Math.max(5, reserveSec)) * 1000));
+      const response = await this.model.chat(this.messages, availableTools, { requestTimeoutMs }, this.session.abortController.signal);
+      const message = response.message || { role: 'assistant', content: '' };
+      this.session.usage(response.model, response.usage?.prompt_tokens, response.usage?.completion_tokens, response.usage?.prompt_tokens_details?.cached_tokens);
+      this.messages.push(message);
+      if (!Array.isArray(message.tool_calls) || message.tool_calls.length === 0) {
+        const content = String(message.content || '').trim();
+        if (content) this.latestSummary = content.slice(0, 6000);
+        idle = true;
+        break;
+      }
+      await this.#callTools(message, { allowPlanOnly });
+      if (allowPlanOnly && this.planAccepted) {
+        idle = true;
+        break;
+      }
+      if (this.toolCalls >= this.config.maxAgentTurns * 4) {
+        this.session.log('Tool-call budget reached; ending agent action loop before task deadline.');
+        break;
+      }
+    }
+    return idle;
+  }
+
+  async start() {
+    if (!this.model.configured) throw new Error('No model provider configured.');
+    let planSubmitted = false;
+    for (let attempt = 0; attempt < 2 && !planSubmitted && !this.session.cancelled; attempt++) {
+      await this.#runUntilIdle(8, { allowPlanOnly: true, reserveSec: 300 });
+      planSubmitted = this.planAccepted;
+      if (!planSubmitted) this.messages.push({ role: 'user', content: 'The proposed plan was not accepted because its evidence or file authorization was insufficient. Re-read the task sources and call submit_task_plan again with exact source quotes and valid output paths. Do not use workspace-changing tools before a plan is accepted.' });
+    }
+    if (!planSubmitted) {
+      this.session.log('No valid task plan was accepted. Agent is restricted to read-only tools and no deliverables can be created.');
+    }
+    this.session.log(`Task plan recorded: ${this.allowedEntries.length} authorized deliverable path(s).`);
+    const remainingTurns = Math.max(0, this.config.maxAgentTurns - this.turns - 16);
+    if (planSubmitted && remainingTurns > 0) {
+      await this.#runUntilIdle(remainingTurns, { reserveSec: 300 });
+    }
+    return { messages: this.messages, latestSummary: this.latestSummary, allowedEntries: this.allowedEntries, physicsCheckPlan: this.physicsCheckPlan, turns: this.turns, toolCalls: this.toolCalls };
+  }
+
+  async continueWith(instruction) {
+    if (!this.planAccepted || this.session.cancelled || this.turns >= this.config.maxAgentTurns) return;
+    this.messages.push({ role: 'user', content: String(instruction).slice(0, 15000) });
+    const remainingTurns = this.config.maxAgentTurns - this.turns;
+    if (remainingTurns <= 0) return;
+    await this.#runUntilIdle(Math.min(4, remainingTurns), { reserveSec: 15 });
+  }
+}
