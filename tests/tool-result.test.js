@@ -11,6 +11,9 @@ test('oversized tool results become valid JSON with a bounded preview', () => {
   const message = toolResultMessage('call-2', { value: 'x'.repeat(40000) });
   const parsed = JSON.parse(message.content);
   assert.equal(parsed.truncated, true);
+  assert.equal(parsed.ok, false);
+  assert.equal(parsed.incomplete, true);
+  assert.match(parsed.error, /must not be treated as a verified result/);
   assert.ok(parsed.preview.length <= 28000);
   assert.ok(message.content.length <= 30000);
 });

@@ -170,8 +170,10 @@ export function toolResultMessage(toolCallId, result) {
   }
   if (serialized.length > 30000) {
     serialized = JSON.stringify({
+      ok: false,
+      incomplete: true,
       truncated: true,
-      notice: "Tool result exceeded the 30000-character context limit; preview only.",
+      error: "Tool result exceeded the 30000-character context limit. The preview is incomplete and must not be treated as a verified result.",
       preview: serialized.slice(0, 28000),
     });
   }
