@@ -374,3 +374,40 @@ test('ProtocolSession bounds the waiting request queue', async () => {
   assert.equal(session.queuedRequests, 0);
   assert.equal(ws.sent.length, 0);
 });
+
+test('ProtocolSession never exceeds eight in-flight requests when queued requests wake together', async () => {
+  const ws = new FakeWebSocket();
+  const session = new ProtocolSession(ws, {
+    type: 'task',
+    protocol: 1,
+    limits: {},
+  });
+
+  const active = Array.from(
+    { length: 8 },
+    (_, index) => session.exec(`echo active-${index}`, 60)
+  );
+  const waiting = Array.from(
+    { length: 2 },
+    (_, index) => session.exec(`echo queued-${index}`, 60)
+  );
+  const cleanup = Promise.allSettled([...active, ...waiting]);
+
+  try {
+    const firstId = ws.sent[0].id;
+    ws.emit('message', Buffer.from(JSON.stringify({
+      type: 'result',
+      id: firstId,
+      ok: true,
+    })));
+
+    await new Promise(resolve => setTimeout(resolve, 75));
+
+    assert.equal(ws.sent.length, 9);
+    assert.equal(session.pending.size, 8);
+  } finally {
+    ws.readyState = 3;
+    ws.emit('close');
+    await cleanup;
+  }
+});
