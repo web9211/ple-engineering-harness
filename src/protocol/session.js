@@ -2,6 +2,7 @@ import { log } from '../utils/log.js';
 
 const MAX_FRAME_BYTES = 16 * 1024 * 1024;
 const MAX_IN_FLIGHT = 8;
+const MAX_QUEUED_REQUESTS = 32;
 const MIN_REMAINING_FOR_REQUEST_SEC = 3;
 
 function hasUnpairedSurrogates(value) {
@@ -49,6 +50,7 @@ export class ProtocolSession {
     this.limits = task.limits || {};
     this.mcpServers = Array.isArray(task.mcp_servers) ? task.mcp_servers : [];
     this.pending = new Map();
+    this.queuedRequests = 0;
     this.nextId = 1;
     this.cancelled = false;
     this.closed = false;
@@ -148,11 +150,22 @@ export class ProtocolSession {
     if (this.closed || this.ws.readyState !== 1) throw new Error('WebSocket is not open');
     if (this.cancelled) throw new Error(`Task cancelled: ${this.cancelReason}`);
     if (this.doneSent) throw new Error('Task has already been marked done');
-    while (this.pending.size >= MAX_IN_FLIGHT) {
-      await new Promise((resolve) => setTimeout(resolve, 25));
-      if (this.closed || this.ws.readyState !== 1) throw new Error('WebSocket is not open');
-      if (this.cancelled) throw new Error(`Task cancelled: ${this.cancelReason}`);
-      if (this.doneSent) throw new Error('Task has already been marked done');
+    if (this.pending.size >= MAX_IN_FLIGHT) {
+      if (this.queuedRequests >= MAX_QUEUED_REQUESTS) {
+        throw new Error('Evaluator request queue is full');
+      }
+
+      this.queuedRequests++;
+      try {
+        while (this.pending.size >= MAX_IN_FLIGHT) {
+          await new Promise((resolve) => setTimeout(resolve, 25));
+          if (this.closed || this.ws.readyState !== 1) throw new Error('WebSocket is not open');
+          if (this.cancelled) throw new Error(`Task cancelled: ${this.cancelReason}`);
+          if (this.doneSent) throw new Error('Task has already been marked done');
+        }
+      } finally {
+        this.queuedRequests--;
+      }
     }
     const remaining = this.remainingTimeSec();
     if (remaining != null && remaining < MIN_REMAINING_FOR_REQUEST_SEC) {

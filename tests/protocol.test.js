@@ -336,3 +336,41 @@ test('ProtocolSession terminates after an oversized incoming frame', async () =>
 
   assert.equal(ws.sent.length, 1);
 });
+
+test('ProtocolSession bounds the waiting request queue', async () => {
+  const ws = new FakeWebSocket();
+  const session = new ProtocolSession(ws, {
+    type: 'task',
+    protocol: 1,
+    limits: {},
+  });
+
+  for (let index = 0; index < 8; index++) {
+    session.pending.set(`occupied-${index}`, {});
+  }
+
+  const waiting = Array.from(
+    { length: 32 },
+    (_, index) => session.exec(`echo waiting-${index}`, 60)
+  );
+  const cleanup = Promise.allSettled(waiting);
+
+  try {
+    await assert.rejects(
+      Promise.race([
+        session.exec('echo overflow', 60),
+        new Promise((_, reject) =>
+          setTimeout(() => reject(new Error('Queue limit was not enforced')), 100)
+        ),
+      ]),
+      /request queue is full/
+    );
+  } finally {
+    session.closed = true;
+    ws.readyState = 3;
+    await cleanup;
+  }
+
+  assert.equal(session.queuedRequests, 0);
+  assert.equal(ws.sent.length, 0);
+});
