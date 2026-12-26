@@ -73,3 +73,62 @@ test('read_file reports parser truncation for extracted documents', async () => 
   assert.equal(result.returned_chars, 12000);
   assert.equal(result.text.length, 12000);
 });
+
+
+test('read_file returns structured CSV rows through the parser', async () => {
+  const context = createContext('name,value\nbeam,12');
+  context.parseFile = async () => ({
+    text: 'name | value\nbeam | 12',
+    structured: {
+      kind: 'csv',
+      rows: [['name', 'value'], ['beam', '12']],
+    },
+    truncated: false,
+    source_chars: 22,
+    returned_chars: 22,
+    parseError: null,
+  });
+
+  const result = await executeTool(
+    'read_file',
+    { path: 'measurements.csv' },
+    context,
+  );
+
+  assert.equal(result.structured.kind, 'csv');
+  assert.deepEqual(result.structured.rows, [
+    ['name', 'value'],
+    ['beam', '12'],
+  ]);
+});
+
+test('read_file returns bounded Excel rows without internal cell objects', async () => {
+  const rows = Array.from({ length: 305 }, (_, i) => [`row-${i + 1}`]);
+  const context = createContext('binary-placeholder');
+  context.parseFile = async () => ({
+    text: 'Sheet: Data',
+    structured: {
+      kind: 'xlsx',
+      sheets: {
+        Data: { rows, cells: { internal: 'not for model context' } },
+      },
+    },
+    truncated: true,
+    omitted_rows: 5,
+    omitted_by_sheet: { Data: 5 },
+    source_chars: 100,
+    returned_chars: 50,
+    parseError: null,
+  });
+
+  const result = await executeTool(
+    'read_file',
+    { path: 'measurements.xlsx' },
+    context,
+  );
+
+  assert.equal(result.structured.kind, 'xlsx');
+  assert.equal(result.structured.sheets.Data.rows.length, 300);
+  assert.equal(result.structured.sheets.Data.omitted_rows, 5);
+  assert.equal('cells' in result.structured.sheets.Data, false);
+});

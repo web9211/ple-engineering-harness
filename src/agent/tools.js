@@ -79,6 +79,33 @@ function isAllowedWorkspacePath(path, allowedEntries, workdir) {
   return allowedEntries.some((item) => item.path === relative && item.action !== 'delete');
 }
 
+function structuredPreview(structured) {
+  if (!structured || typeof structured !== 'object') return null;
+
+  if (structured.kind === 'csv') {
+    const rows = Array.isArray(structured.rows) ? structured.rows : [];
+    return {
+      kind: 'csv',
+      rows: rows.slice(0, 600),
+      omitted_rows: Math.max(0, rows.length - 600),
+    };
+  }
+
+  if (structured.kind === 'xlsx') {
+    const sheets = {};
+    for (const [name, sheet] of Object.entries(structured.sheets || {})) {
+      const rows = Array.isArray(sheet?.rows) ? sheet.rows : [];
+      sheets[name] = {
+        rows: rows.slice(0, 300),
+        omitted_rows: Math.max(0, rows.length - 300),
+      };
+    }
+    return { kind: 'xlsx', sheets };
+  }
+
+  return structured;
+}
+
 function shellQuote(value) { return `'${String(value).replace(/'/g, `'\\''`)}'`; }
 
 async function assertNoSymlinkInWritePath(session, path) {
@@ -116,13 +143,14 @@ export async function executeTool(name, args, context) {
     const safePath = normalizeReadPath(args.path, session.workdir);
     const { buffer, size, truncated } = await session.readFile(safePath);
     const ext = String(args.path).toLowerCase().split('.').pop();
-    if (['pdf', 'xlsx', 'xls', 'xlsm', 'docx', 'dxf', 'ifc', 'step', 'stp', 'iges', 'igs', 'png', 'jpg', 'jpeg', 'webp'].includes(ext)) {
+    if (['pdf', 'xlsx', 'xls', 'xlsm', 'docx', 'dxf', 'ifc', 'step', 'stp', 'iges', 'igs', 'png', 'jpg', 'jpeg', 'webp', 'csv', 'tsv'].includes(ext)) {
       const parsed = await context.parseFile(safePath, buffer);
       return {
         path: safePath,
         size,
         truncated: Boolean(truncated || parsed.truncated),
         text: parsed.text,
+        structured: structuredPreview(parsed.structured),
         source_chars: parsed.source_chars,
         returned_chars: parsed.returned_chars,
         omitted_rows: parsed.omitted_rows,
