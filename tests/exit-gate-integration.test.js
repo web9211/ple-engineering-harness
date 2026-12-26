@@ -31,7 +31,7 @@ async function fixture(t, options = {}) {
     log() {},
     async exec(command) {
       try {
-        const result = await execFileAsync('bash', ['-lc', command], {
+        const result = await execFileAsync('bash', ['-c', command], {
           cwd: workdir,
           maxBuffer: 16 * 1024 * 1024,
           timeout: 10000,
