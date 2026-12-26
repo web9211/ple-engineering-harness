@@ -412,3 +412,35 @@ test('duplicate tool-call IDs are rejected before any tool executes', async () =
   assert.equal(mcpCalls, 0);
   assert.equal(loop.messages.some((message) => message.role === 'tool'), false);
 });
+
+test('does not execute tools when the session closes as the model response arrives', async () => {
+  let mcpCalls = 0;
+  let modelCalls = 0;
+  let session;
+
+  const model = {
+    configured: true,
+    async chat() {
+      modelCalls++;
+      session.closed = true;
+      session.abortController.abort(new Error('WebSocket closed'));
+      return toolCallResponse();
+    },
+  };
+
+  const fixture = createFixture({
+    model,
+    async call() {
+      mcpCalls++;
+      return { ok: true };
+    },
+  });
+
+  const { loop } = fixture;
+  session = fixture.session;
+
+  await assert.rejects(loop.continueWith('Continue.'), /WebSocket closed/);
+
+  assert.equal(modelCalls, 1);
+  assert.equal(mcpCalls, 0);
+});

@@ -4,6 +4,11 @@ import { validatePlan } from '../workspace/snapshot.js';
 import { extractFileContent } from '../parsers/index.js';
 import { log } from '../utils/log.js';
 
+function isSessionInterrupted(session) {
+  return session.closed || session.cancelled || session.doneSent ||
+    session.abortController.signal.aborted;
+}
+
 export function parseArguments(raw) {
   let value;
   if (raw && typeof raw === "object") {
@@ -94,7 +99,9 @@ export class AgentLoop {
 
     const toolCallLimit = this.config.maxAgentTurns * 4;
     for (const call of message.tool_calls) {
-      if (this.session.cancelled) break;
+      if (isSessionInterrupted(this.session)) {
+        throw this.session.abortController.signal.reason || new Error('Session interrupted');
+      }
       const name = call.function?.name;
       let result;
 
@@ -146,7 +153,7 @@ export class AgentLoop {
 
   async #runUntilIdle(maxTurns, { allowPlanOnly = false, reserveSec = 0 } = {}) {
     let idle = false;
-    for (let turn = 0; turn < maxTurns && !this.session.cancelled; turn++) {
+    for (let turn = 0; turn < maxTurns && !isSessionInterrupted(this.session); turn++) {
       const remaining = this.session.remainingTimeSec();
       if (remaining != null && remaining <= reserveSec + 5) {
         this.session.log(`Agent turn stopped to preserve ${reserveSec}s for verification and final reporting.`);
@@ -156,6 +163,9 @@ export class AgentLoop {
       const availableTools = allowPlanOnly ? this.planningTools : this.tools;
       const requestTimeoutMs = remaining == null ? this.config.modelTimeoutMs : Math.max(1000, Math.min(this.config.modelTimeoutMs, (remaining - Math.max(5, reserveSec)) * 1000));
       const response = await this.model.chat(this.messages, availableTools, { requestTimeoutMs }, this.session.abortController.signal);
+      if (isSessionInterrupted(this.session)) {
+        throw this.session.abortController.signal.reason || new Error('Session interrupted');
+      }
       const message = response.message || { role: 'assistant', content: '' };
       this.session.usage(response.model, response.usage?.prompt_tokens, response.usage?.completion_tokens, response.usage?.prompt_tokens_details?.cached_tokens);
       this.messages.push(message);
@@ -181,7 +191,7 @@ export class AgentLoop {
   async start() {
     if (!this.model.configured) throw new Error('No model provider configured.');
     let planSubmitted = false;
-    for (let attempt = 0; attempt < 2 && !planSubmitted && !this.session.cancelled; attempt++) {
+    for (let attempt = 0; attempt < 2 && !planSubmitted && !isSessionInterrupted(this.session); attempt++) {
       await this.#runUntilIdle(8, { allowPlanOnly: true, reserveSec: 300 });
       planSubmitted = this.planAccepted;
       if (!planSubmitted) this.messages.push({ role: 'user', content: 'The proposed plan was not accepted because its evidence or file authorization was insufficient. Re-read the task sources and call submit_task_plan again with exact source quotes and valid output paths. Do not use workspace-changing tools before a plan is accepted.' });
@@ -198,7 +208,7 @@ export class AgentLoop {
   }
 
   async continueWith(instruction) {
-    if (!this.planAccepted || this.session.cancelled || this.turns >= this.config.maxAgentTurns) return;
+    if (!this.planAccepted || isSessionInterrupted(this.session) || this.turns >= this.config.maxAgentTurns) return;
     this.messages.push({ role: 'user', content: String(instruction).slice(0, 15000) });
     const remainingTurns = this.config.maxAgentTurns - this.turns;
     if (remainingTurns <= 0) return;
