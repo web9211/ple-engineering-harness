@@ -146,6 +146,9 @@ export class AgentLoop {
           log.warn('Agent tool call failed', { tool: name, error_type: error?.name || 'Error' });
         }
       }
+      if (isSessionInterrupted(this.session)) {
+        throw this.session.abortController.signal.reason || new Error('Session interrupted');
+      }
       this.session.log(`tool ${name}: ${result?.error || result?.ok === false ? 'failed' : 'completed'}`);
       this.messages.push(toolResultMessage(call.id, result));
     }

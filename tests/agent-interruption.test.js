@@ -444,3 +444,40 @@ test('does not execute tools when the session closes as the model response arriv
   assert.equal(modelCalls, 1);
   assert.equal(mcpCalls, 0);
 });
+
+test('discards an MCP result that arrives after session interruption', async () => {
+  let mcpCalls = 0;
+  let session;
+
+  const model = {
+    configured: true,
+    async chat() {
+      return toolCallResponse();
+    },
+  };
+
+  const fixture = createFixture({
+    model,
+    async call() {
+      mcpCalls++;
+      session.closed = true;
+      const error = new Error('WebSocket closed');
+      session.abortController.abort(error);
+      return { ok: true, content: [] };
+    },
+  });
+
+  const { loop } = fixture;
+  session = fixture.session;
+
+  await assert.rejects(
+    loop.continueWith('Continue.'),
+    /WebSocket closed/,
+  );
+
+  assert.equal(mcpCalls, 1);
+  assert.equal(
+    loop.messages.some((message) => message.role === 'tool'),
+    false,
+  );
+});
