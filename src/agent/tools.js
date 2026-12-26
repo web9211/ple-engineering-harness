@@ -140,8 +140,21 @@ export async function executeTool(name, args, context) {
   if (name.startsWith('mcp__')) {
     if (!mcpBridge) throw new Error('No task MCP bridge is available');
     const result = await mcpBridge.call(name, args);
-    const guard = await context.runGuard();
-    return { result, workspace_guard: guard };
+    let guard;
+    try {
+      guard = await context.runGuard();
+    } catch (error) {
+      return {
+        ok: false,
+        result,
+        workspace_guard_error: error.message,
+      };
+    }
+    return {
+      ok: result?.ok !== false,
+      result,
+      workspace_guard: guard,
+    };
   }
   log.warn('Unknown model tool requested', { name });
   throw new Error(`Unknown tool: ${name}`);

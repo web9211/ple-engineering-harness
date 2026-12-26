@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { AgentLoop } from '../src/agent/loop.js';
+import { gzipSync } from 'node:zlib';
 
 const toolName = 'mcp__test__search_123456';
 
@@ -10,6 +11,14 @@ function createFixture({ model, call }) {
       instruction: 'Inspect the workspace and use the test MCP search tool.',
     },
     workdir: '/workspace',
+    async exec() {
+      return {
+        exit_code: 0,
+        output: gzipSync(Buffer.alloc(0)).toString('base64'),
+        timed_out: false,
+        truncated: false,
+      };
+    },
     closed: false,
     cancelled: false,
     doneSent: false,
@@ -52,7 +61,7 @@ function createFixture({ model, call }) {
       context: 'Test workspace discovery.',
       parsedFiles: [],
     },
-    baseline: {},
+    baseline: { map: new Map() },
     mcpBridge,
   });
 
@@ -199,6 +208,51 @@ test('WebSocket interruption propagates out of the agent loop', async () => {
     false,
     'Interrupted MCP call must not become an ordinary tool result',
   );
+});
+
+test('MCP tool-level errors are surfaced as failed tool results', async () => {
+  let modelCalls = 0;
+  let mcpCalls = 0;
+
+  const model = {
+    async chat() {
+      modelCalls++;
+      if (modelCalls === 1) return toolCallResponse();
+      return {
+        message: {
+          role: 'assistant',
+          content: 'The MCP tool returned an error.',
+        },
+      };
+    },
+  };
+
+  const { loop } = createFixture({
+    model,
+    async call() {
+      mcpCalls++;
+      return {
+        ok: false,
+        isError: true,
+        content: [{ type: 'text', text: 'Permission denied' }],
+      };
+    },
+  });
+
+  await loop.continueWith('Continue.');
+
+  assert.equal(mcpCalls, 1);
+  assert.equal(modelCalls, 2);
+
+  const toolResult = loop.messages.find(
+    (message) => message.role === 'tool',
+  );
+  assert.ok(toolResult, 'Expected a tool result');
+
+  const parsed = JSON.parse(toolResult.content);
+  assert.equal(parsed.ok, false);
+  assert.equal(parsed.result.isError, true);
+  assert.equal(parsed.result.content[0].text, 'Permission denied');
 });
 
 test('ordinary MCP failure remains recoverable', async () => {
