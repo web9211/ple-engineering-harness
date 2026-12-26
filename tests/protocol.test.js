@@ -308,3 +308,31 @@ test('ProtocolSession finish rejects pending requests and blocks new requests', 
 
   assert.equal(ws.sent.filter((frame) => frame.type === 'done').length, 1);
 });
+
+test('ProtocolSession terminates after an oversized incoming frame', async () => {
+  const ws = new FakeWebSocket();
+  const session = new ProtocolSession(ws, {
+    type: 'task',
+    protocol: 1,
+    limits: {},
+  });
+
+  const pending = session.exec('echo oversized', 60);
+  const rejection = assert.rejects(pending, /Incoming frame exceeded 16 MiB/);
+
+  ws.emit('message', Buffer.alloc(16 * 1024 * 1024 + 1));
+
+  await rejection;
+
+  assert.equal(session.closed, true);
+  assert.equal(session.abortController.signal.aborted, true);
+  assert.match(session.abortController.signal.reason.message, /Incoming frame exceeded 16 MiB/);
+  assert.equal(session.pending.size, 0);
+
+  await assert.rejects(
+    () => session.exec('echo after oversized frame', 10),
+    /WebSocket is not open/
+  );
+
+  assert.equal(ws.sent.length, 1);
+});

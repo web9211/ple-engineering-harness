@@ -79,7 +79,10 @@ export class ProtocolSession {
     }
     const rawBuffer = Array.isArray(raw) ? Buffer.concat(raw) : Buffer.from(raw);
     if (rawBuffer.length > MAX_FRAME_BYTES) {
-      this.#rejectPending(new Error('Incoming frame exceeded 16 MiB'));
+      const failure = new Error('Incoming frame exceeded 16 MiB');
+      this.closed = true;
+      this.abortController.abort(failure);
+      this.#rejectPending(failure);
       return;
     }
     let message;
