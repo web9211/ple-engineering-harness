@@ -79,33 +79,97 @@ function isAllowedWorkspacePath(path, allowedEntries, workdir) {
   return allowedEntries.some((item) => item.path === relative && item.action !== 'delete');
 }
 
+const STRUCTURED_PREVIEW_MAX_CHARS = 12000;
+
 function structuredPreview(structured) {
   if (!structured || typeof structured !== 'object') return null;
 
   if (structured.kind === 'csv') {
-    const rows = Array.isArray(structured.rows) ? structured.rows : [];
-    return {
+    const sourceRows = Array.isArray(structured.rows) ? structured.rows : [];
+    const preview = {
       kind: 'csv',
-      rows: rows.slice(0, 600),
-      omitted_rows: Math.max(0, rows.length - 600),
+      rows: [],
+      omitted_rows: sourceRows.length,
+      truncated: sourceRows.length > 0,
     };
+
+    let size = JSON.stringify(preview).length;
+
+    for (const row of sourceRows.slice(0, 600)) {
+      const rowJson = JSON.stringify(row);
+      const addedSize = rowJson.length + (preview.rows.length ? 1 : 0);
+
+      if (size + addedSize > STRUCTURED_PREVIEW_MAX_CHARS - 128) break;
+
+      preview.rows.push(row);
+      size += addedSize;
+      preview.omitted_rows -= 1;
+    }
+
+    preview.truncated = preview.omitted_rows > 0;
+    return preview;
   }
 
   if (structured.kind === 'xlsx') {
-    const sheets = {};
-    for (const [name, sheet] of Object.entries(structured.sheets || {})) {
+    const entries = Object.entries(structured.sheets || {});
+    const selected = entries.slice(0, 20);
+    const preview = {
+      kind: 'xlsx',
+      sheets: {},
+      omitted_sheets: Math.max(0, entries.length - selected.length),
+      truncated: entries.length > selected.length,
+    };
+
+    let size = JSON.stringify(preview).length;
+    let stop = false;
+
+    for (const [rawName, sheet] of selected) {
+      const name = String(rawName).slice(0, 120);
       const rows = Array.isArray(sheet?.rows) ? sheet.rows : [];
-      sheets[name] = {
-        rows: rows.slice(0, 300),
-        omitted_rows: Math.max(0, rows.length - 300),
+
+      preview.sheets[name] = {
+        rows: [],
+        omitted_rows: rows.length,
       };
+
+      // Recalculate only when adding a sheet, not for every row.
+      size = JSON.stringify(preview).length;
+
+      for (const row of rows.slice(0, 300)) {
+        const sheetPreview = preview.sheets[name];
+        const rowJson = JSON.stringify(row);
+        const addedSize = rowJson.length + (sheetPreview.rows.length ? 1 : 0);
+
+        if (size + addedSize > STRUCTURED_PREVIEW_MAX_CHARS - 128) {
+          stop = true;
+          break;
+        }
+
+        sheetPreview.rows.push(row);
+        size += addedSize;
+        sheetPreview.omitted_rows -= 1;
+      }
+
+      if (stop) break;
     }
-    return { kind: 'xlsx', sheets };
+
+    if (stop) {
+      const includedNames = Object.keys(preview.sheets);
+      const lastIncluded = includedNames[includedNames.length - 1];
+      const lastIndex = selected.findIndex(
+        ([name]) => String(name).slice(0, 120) === lastIncluded,
+      );
+      preview.omitted_sheets += Math.max(0, selected.length - lastIndex - 1);
+    }
+
+    preview.truncated = preview.truncated ||
+      Object.values(preview.sheets).some((sheet) => sheet.omitted_rows > 0);
+
+    return preview;
   }
 
   return structured;
 }
-
 function shellQuote(value) { return `'${String(value).replace(/'/g, `'\\''`)}'`; }
 
 async function assertNoSymlinkInWritePath(session, path) {

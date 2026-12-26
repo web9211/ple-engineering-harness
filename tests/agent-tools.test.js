@@ -132,3 +132,61 @@ test('read_file returns bounded Excel rows without internal cell objects', async
   assert.equal(result.structured.sheets.Data.omitted_rows, 5);
   assert.equal('cells' in result.structured.sheets.Data, false);
 });
+
+
+test('read_file keeps structured CSV previews within the total character budget', async () => {
+  const rows = Array.from({ length: 50 }, (_, i) => [`row-${i}`, 'x'.repeat(600)]);
+  const context = createContext('csv-placeholder');
+  context.parseFile = async () => ({
+    text: 'CSV preview',
+    structured: { kind: 'csv', rows },
+    truncated: false,
+    source_chars: 30000,
+    returned_chars: 100,
+    parseError: null,
+  });
+
+  const result = await executeTool(
+    'read_file',
+    { path: 'large.csv' },
+    context,
+  );
+
+  assert.ok(JSON.stringify(result.structured).length <= 12000);
+  assert.equal(result.structured.truncated, true);
+  assert.ok(result.structured.omitted_rows > 0);
+  assert.ok(result.structured.rows.length < rows.length);
+});
+
+test('read_file keeps multi-sheet Excel previews within the total character budget', async () => {
+  const rows = Array.from({ length: 40 }, (_, i) => [`row-${i}`, 'y'.repeat(600)]);
+  const context = createContext('xlsx-placeholder');
+  context.parseFile = async () => ({
+    text: 'Workbook preview',
+    structured: {
+      kind: 'xlsx',
+      sheets: {
+        First: { rows, cells: { internal: true } },
+        Second: { rows, cells: { internal: true } },
+      },
+    },
+    truncated: false,
+    source_chars: 50000,
+    returned_chars: 100,
+    parseError: null,
+  });
+
+  const result = await executeTool(
+    'read_file',
+    { path: 'large.xlsx' },
+    context,
+  );
+
+  assert.ok(JSON.stringify(result.structured).length <= 12000);
+  assert.equal(result.structured.truncated, true);
+  assert.ok(
+    Object.values(result.structured.sheets)
+      .some((sheet) => sheet.omitted_rows > 0),
+  );
+  assert.ok(!('cells' in result.structured.sheets.First));
+});
