@@ -282,3 +282,29 @@ test('ProtocolSession ignores late results after a request times out', async () 
   assert.equal(result.value, 'current');
   assert.equal(session.pending.size, 0);
 });
+
+test('ProtocolSession finish rejects pending requests and blocks new requests', async () => {
+  const ws = new FakeWebSocket();
+  const session = new ProtocolSession(ws, {
+    type: 'task',
+    protocol: 1,
+    limits: {},
+  });
+
+  const pending = session.exec('echo finish', 60);
+  const rejection = assert.rejects(pending, /Task finished/);
+
+  assert.equal(session.finish('Completed.'), true);
+  await rejection;
+
+  assert.equal(session.doneSent, true);
+  assert.equal(session.pending.size, 0);
+  assert.equal(ws.sent.filter((frame) => frame.type === 'done').length, 1);
+
+  await assert.rejects(
+    () => session.exec('echo after finish', 10),
+    /Task has already been marked done/
+  );
+
+  assert.equal(ws.sent.filter((frame) => frame.type === 'done').length, 1);
+});
