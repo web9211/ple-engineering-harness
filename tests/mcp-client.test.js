@@ -650,3 +650,45 @@ test('MCP resource blocks reject incorrectly typed text or blob fields', async (
     });
   }
 });
+
+test('MCP bridge rejects a successful response arriving after session interruption', async () => {
+  const session = makeSession(oneServer());
+
+  session.http = async (url, method, headers, body) => {
+    const request = JSON.parse(body);
+
+    if (request.method === 'initialize') {
+      return response(request.id, {
+        protocolVersion: '2025-03-26',
+        capabilities: {},
+      });
+    }
+    if (request.method === 'notifications/initialized') return notificationAck();
+    if (request.method === 'tools/list') {
+      return response(request.id, {
+        tools: [{
+          name: 'search_files',
+          inputSchema: { type: 'object', properties: {} },
+        }],
+      });
+    }
+    if (request.method === 'tools/call') {
+      const error = new Error('WebSocket closed');
+      session.closed = true;
+      session.abortController.abort(error);
+
+      // Simulate a response arriving despite the interruption.
+      return response(request.id, { content: [] });
+    }
+
+    throw new Error('Unexpected MCP method');
+  };
+
+  const bridge = new McpBridge(session);
+  const [tool] = await bridge.initialize();
+
+  await assert.rejects(
+    () => bridge.call(tool.function.name, {}),
+    /WebSocket closed/,
+  );
+});

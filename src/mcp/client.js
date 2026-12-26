@@ -142,6 +142,17 @@ export class McpBridge {
     };
 
     const response = await this.session.http(server.url, 'POST', headers, JSON.stringify(payload));
+
+    if (
+      this.session.closed ||
+      this.session.cancelled ||
+      this.session.doneSent ||
+      this.session.abortController.signal.aborted
+    ) {
+      throw this.session.abortController.signal.reason
+        || new Error('Task session is no longer active');
+    }
+
     if (response.truncated) throw new Error('MCP response was truncated');
 
     const responseHeaders = Object.fromEntries(
