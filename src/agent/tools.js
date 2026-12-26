@@ -121,7 +121,15 @@ export async function executeTool(name, args, context) {
       return { path: safePath, size, truncated, text: parsed.text, parseError: parsed.parseError };
     }
     const text = buffer.toString('utf8');
-    return { path: safePath, size, truncated, content: text.slice(0, 25000) };
+    const content = text.slice(0, 25000);
+    return {
+      path: safePath,
+      size,
+      truncated: Boolean(truncated || content.length < text.length),
+      content,
+      content_chars: text.length,
+      returned_chars: content.length,
+    };
   }
   if (name === 'write_file') {
     const path = cleanPath(args.path);
