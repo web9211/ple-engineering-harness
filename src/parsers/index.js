@@ -25,24 +25,74 @@ function clip(text, maxChars = 12000) {
 
 export function parseCsv(text, delimiter = ',') {
   const rows = [];
-  let row = [], cell = '', quoted = false;
+  let row = [];
+  let cell = '';
+  let state = 'start';
+
+  function endField() {
+    row.push(cell);
+    cell = '';
+    state = 'start';
+  }
+
+  function endRow() {
+    endField();
+    if (row.some((value) => value !== '')) rows.push(row);
+    row = [];
+  }
+
   for (let i = 0; i < text.length; i++) {
     const char = text[i];
+
+    if (state === 'quoted') {
+      if (char === '"') {
+        if (text[i + 1] === '"') {
+          cell += '"';
+          i++;
+        } else {
+          state = 'afterQuote';
+        }
+      } else {
+        cell += char;
+      }
+      continue;
+    }
+
+    if (state === 'afterQuote') {
+      if (char === delimiter) {
+        endField();
+      } else if (char === '\n' || char === '\r') {
+        if (char === '\r' && text[i + 1] === '\n') i++;
+        endRow();
+      } else {
+        throw new Error('CSV contains unexpected characters after a closing quote');
+      }
+      continue;
+    }
+
     if (char === '"') {
-      if (quoted && text[i + 1] === '"') { cell += '"'; i++; }
-      else quoted = !quoted;
-    } else if (char === delimiter && !quoted) {
-      row.push(cell); cell = '';
-    } else if ((char === '\n' || char === '\r') && !quoted) {
+      if (state !== 'start') {
+        throw new Error('CSV contains a quote inside an unquoted field');
+      }
+      state = 'quoted';
+    } else if (char === delimiter) {
+      endField();
+    } else if (char === '\n' || char === '\r') {
       if (char === '\r' && text[i + 1] === '\n') i++;
-      row.push(cell); cell = '';
-      if (row.some((value) => value !== '')) rows.push(row);
-      row = [];
-    } else cell += char;
+      endRow();
+    } else {
+      cell += char;
+      state = 'unquoted';
+    }
   }
-  if (quoted) throw new Error('CSV contains an unterminated quoted field');
+
+  if (state === 'quoted') {
+    throw new Error('CSV contains an unterminated quoted field');
+  }
+
   row.push(cell);
   if (row.some((value) => value !== '')) rows.push(row);
+
   return rows;
 }
 

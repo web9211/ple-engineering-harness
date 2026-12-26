@@ -123,3 +123,27 @@ test('Excel parser reports omitted rows per sheet', async () => {
   assert.equal(result.structured.sheets.SheetA.rows.length, 305);
   assert.equal(result.structured.sheets.SheetB.rows.length, 302);
 });
+
+test('parseCsv rejects characters after a closing quote', () => {
+  assert.throws(
+    () => parseCsv('name,value\n"beam"junk,12'),
+    /after a closing quote/
+  );
+});
+
+test('parseCsv rejects quotes inside unquoted fields', () => {
+  assert.throws(
+    () => parseCsv('name,value\nbe"am,12'),
+    /quote inside an unquoted field/
+  );
+});
+
+test('parseCsv supports escaped quotes and quoted newlines', () => {
+  assert.deepEqual(
+    parseCsv('name,note\nBeam,"grade ""A"",\nstructural steel"'),
+    [
+      ['name', 'note'],
+      ['Beam', 'grade "A",\nstructural steel'],
+    ]
+  );
+});
