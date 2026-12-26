@@ -8,7 +8,8 @@ import { discoverWorkspace } from './src/workspace/discovery.js';
 import { AgentLoop } from './src/agent/loop.js';
 import { runExitGate } from './src/verification/exit-gate.js';
 import { log } from './src/utils/log.js';
-import { trackTask, drainTasks } from './src/server/task-registry.js';
+import { trackTask } from './src/server/task-registry.js';
+import { shutdownServer } from './src/server/shutdown.js';
 
 const config = getConfig();
 const model = new ModelClient(config);
@@ -139,35 +140,15 @@ let shuttingDown = false;
 async function shutdown(signal) {
   if (shuttingDown) return;
   shuttingDown = true;
+
   log.info('Received shutdown signal; draining active tasks.', { signal });
 
-  const serverClosed = new Promise((resolve) => wss.close(resolve));
-
-  for (const client of wss.clients) {
-    if (client.readyState === 1) client.close(1001, 'Server shutting down');
-  }
-
-  const drained = await drainTasks(activeTasks, 5000);
-
-  if (!drained) {
-    log.warn('Shutdown grace period expired; terminating remaining WebSocket clients.', {
-      active_tasks: activeTasks.size,
-    });
-
-    for (const client of wss.clients) client.terminate();
-    await drainTasks(activeTasks, 1000);
-  }
-
-  // Do not let a stuck connection prevent process shutdown indefinitely.
-  await Promise.race([
-    serverClosed,
-    new Promise((resolve) => setTimeout(resolve, 1000)),
-  ]);
-
-  log.info('Server shutdown sequence completed.', {
-    remaining_tasks: activeTasks.size,
+  await shutdownServer({
+    wss,
+    activeTasks,
+    logger: log,
+    exit: (code) => process.exit(code),
   });
-  process.exit(0);
 }
 
 process.on('SIGTERM', () => shutdown('SIGTERM'));
