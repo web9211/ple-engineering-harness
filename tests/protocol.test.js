@@ -219,3 +219,66 @@ test('ProtocolSession stops waiting for an in-flight slot after disconnect', asy
   assert.equal(ws.sent.length, 0);
   session.pending.clear();
 });
+
+test('ProtocolSession rejects pending requests and clears them on WebSocket close', async () => {
+  const ws = new FakeWebSocket();
+  const session = new ProtocolSession(ws, {
+    type: 'task',
+    protocol: 1,
+    limits: {},
+  });
+
+  const pending = session.exec('echo close', 60);
+  const rejection = assert.rejects(pending, /WebSocket closed/);
+
+  ws.readyState = 3;
+  ws.emit('close');
+
+  await rejection;
+
+  assert.equal(session.closed, true);
+  assert.equal(session.abortController.signal.aborted, true);
+  assert.equal(session.pending.size, 0);
+});
+
+test('ProtocolSession ignores late results after a request times out', async () => {
+  const ws = new FakeWebSocket();
+  const session = new ProtocolSession(ws, {
+    type: 'task',
+    protocol: 1,
+    limits: {},
+  });
+
+  await assert.rejects(
+    session.request({ type: 'probe' }, 1),
+    /Evaluator request timed out/
+  );
+
+  assert.equal(session.pending.size, 0);
+
+  const nextRequest = session.request({ type: 'probe' }, 60);
+  let nextSettled = false;
+  nextRequest.then(() => { nextSettled = true; });
+
+  ws.emit('message', Buffer.from(JSON.stringify({
+    type: 'result',
+    id: '1',
+    ok: true,
+    value: 'late',
+  })));
+
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(nextSettled, false);
+  assert.equal(session.pending.size, 1);
+
+  ws.emit('message', Buffer.from(JSON.stringify({
+    type: 'result',
+    id: '2',
+    ok: true,
+    value: 'current',
+  })));
+
+  const result = await nextRequest;
+  assert.equal(result.value, 'current');
+  assert.equal(session.pending.size, 0);
+});
