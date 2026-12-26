@@ -124,3 +124,25 @@ test('shutdown terminates clients when the task grace period expires', async () 
   assert.ok(fixture.events.some((event) => event.startsWith('warn:')));
   assert.equal(exitCode, 0);
 });
+
+test('shutdown exits when the WebSocket server close callback never fires', {
+  timeout: 1000,
+}, async () => {
+  const fixture = createShutdownFixture();
+  fixture.wss.close = () => {
+    fixture.events.push('server-close-stalled');
+  };
+
+  let exitCode;
+
+  await shutdownServer({
+    ...fixture,
+    activeTasks: new Set(),
+    drain: async () => true,
+    exit: (code) => { exitCode = code; },
+    closeGraceMs: 10,
+  });
+
+  assert.ok(fixture.events.includes('server-close-stalled'));
+  assert.equal(exitCode, 0);
+});
