@@ -12,6 +12,24 @@ test('parseCsv handles quoted commas and escaped quotes', () => {
   ]);
 });
 
+test('parseCsv rejects an unterminated quoted field', () => {
+  assert.throws(
+    () => parseCsv('name,value\\nbeam,"unfinished'),
+    /unterminated quoted field/
+  );
+});
+
+test('CSV extraction reports malformed quoted input as a parse error', async () => {
+  const result = await extractFileContent(
+    'broken.csv',
+    Buffer.from('name,value\\nbeam,"unfinished')
+  );
+
+  assert.match(result.parseError, /unterminated quoted field/);
+  assert.equal(result.structured, null);
+  assert.match(result.text, /Parser error/);
+});
+
 test('scanErrorTokens identifies spreadsheet errors and invalid values', () => {
   assert.deepEqual(scanErrorTokens('A1=#DIV/0!; B1=#REF!; C1=NaN'), ['#REF!', '#DIV/0!', 'NaN']);
   assert.deepEqual(scanErrorTokens('all values are verified'), []);

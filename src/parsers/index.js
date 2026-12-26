@@ -40,6 +40,7 @@ export function parseCsv(text, delimiter = ',') {
       row = [];
     } else cell += char;
   }
+  if (quoted) throw new Error('CSV contains an unterminated quoted field');
   row.push(cell);
   if (row.some((value) => value !== '')) rows.push(row);
   return rows;
