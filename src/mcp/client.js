@@ -394,7 +394,15 @@ export class McpBridge {
     if (!result || typeof result !== "object" || Array.isArray(result)
         || !Array.isArray(result.content)
         || !result.content.every(isValidMcpContentBlock)
-        || (Object.hasOwn(result, "isError") && typeof result.isError !== "boolean")) {
+        || (Object.hasOwn(result, "isError") && typeof result.isError !== "boolean")
+        || (Object.hasOwn(result, "structuredContent") &&
+          (!result.structuredContent ||
+           typeof result.structuredContent !== "object" ||
+           Array.isArray(result.structuredContent)))
+        || (Object.hasOwn(result, "_meta") &&
+          (!result._meta ||
+           typeof result._meta !== "object" ||
+           Array.isArray(result._meta)))) {
       throw new Error("MCP tools/call returned a malformed CallToolResult");
     }
     if (result.isError) return { ...result, ok: false, isError: true };

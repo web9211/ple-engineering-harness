@@ -692,3 +692,27 @@ test('MCP bridge rejects a successful response arriving after session interrupti
     /WebSocket closed/,
   );
 });
+
+
+test('MCP tool calls reject malformed structured content and metadata', async (t) => {
+  const invalidFields = [
+    ['structuredContent', null],
+    ['structuredContent', 'text'],
+    ['structuredContent', []],
+    ['structuredContent', 42],
+    ['structuredContent', false],
+    ['_meta', null],
+    ['_meta', 'text'],
+    ['_meta', []],
+    ['_meta', 42],
+  ];
+
+  for (const [field, value] of invalidFields) {
+    await t.test(`${field}: ${JSON.stringify(value)}`, async () => {
+      await assert.rejects(
+        () => bridgeForCallResult({ content: [], [field]: value }),
+        /malformed CallToolResult/,
+      );
+    });
+  }
+});
