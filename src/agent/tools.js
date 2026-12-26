@@ -118,7 +118,15 @@ export async function executeTool(name, args, context) {
     const ext = String(args.path).toLowerCase().split('.').pop();
     if (['pdf', 'xlsx', 'xls', 'xlsm', 'docx', 'dxf', 'ifc', 'step', 'stp', 'iges', 'igs', 'png', 'jpg', 'jpeg', 'webp'].includes(ext)) {
       const parsed = await context.parseFile(safePath, buffer);
-      return { path: safePath, size, truncated, text: parsed.text, parseError: parsed.parseError };
+      return {
+        path: safePath,
+        size,
+        truncated: Boolean(truncated || parsed.truncated),
+        text: parsed.text,
+        source_chars: parsed.source_chars,
+        returned_chars: parsed.returned_chars,
+        parseError: parsed.parseError,
+      };
     }
     const text = buffer.toString('utf8');
     const content = text.slice(0, 25000);

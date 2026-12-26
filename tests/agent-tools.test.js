@@ -51,3 +51,25 @@ test('read_file preserves the underlying file-read truncation flag', async () =>
 
   assert.equal(result.truncated, true);
 });
+
+test('read_file reports parser truncation for extracted documents', async () => {
+  const context = createContext('binary-placeholder');
+  context.parseFile = async () => ({
+    text: 'A'.repeat(12000),
+    truncated: true,
+    source_chars: 15000,
+    returned_chars: 12000,
+    parseError: null,
+  });
+
+  const result = await executeTool(
+    'read_file',
+    { path: 'drawing.pdf' },
+    context,
+  );
+
+  assert.equal(result.truncated, true);
+  assert.equal(result.source_chars, 15000);
+  assert.equal(result.returned_chars, 12000);
+  assert.equal(result.text.length, 12000);
+});

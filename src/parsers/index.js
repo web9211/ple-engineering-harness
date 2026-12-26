@@ -3,9 +3,24 @@ import { log } from '../utils/log.js';
 
 function clip(text, maxChars = 12000) {
   const value = String(text || '').replace(/\u0000/g, '').trim();
-  if (value.length <= maxChars) return value;
+  if (value.length <= maxChars) {
+    return {
+      text: value,
+      truncated: false,
+      source_chars: value.length,
+      returned_chars: value.length,
+    };
+  }
+
   const half = Math.floor(maxChars / 2);
-  return `${value.slice(0, half)}\n\n[... extracted content clipped ...]\n\n${value.slice(-half)}`;
+  const clipped = `${value.slice(0, half)}\n\n[... extracted content clipped ...]\n\n${value.slice(-half)}`;
+
+  return {
+    text: clipped,
+    truncated: true,
+    source_chars: value.length,
+    returned_chars: clipped.length,
+  };
 }
 
 export function parseCsv(text, delimiter = ',') {
@@ -176,7 +191,11 @@ export async function extractFileContent(path, buffer, { maxChars = 12000, enabl
     const printable = buffer.toString('latin1').replace(/[^\x20-\x7e\r\n\t]/g, ' ');
     output.text = `[Parser error: ${error.message}]\n[Printable preview]\n${printable.slice(0, 1500)}`;
   }
-  output.text = clip(output.text, maxChars);
+  const clipped = clip(output.text, maxChars);
+  output.text = clipped.text;
+  output.truncated = clipped.truncated;
+  output.source_chars = clipped.source_chars;
+  output.returned_chars = clipped.returned_chars;
   return output;
 }
 

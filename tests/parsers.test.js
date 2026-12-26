@@ -39,3 +39,23 @@ test('IFC parser resolves the supported Node package entry point', async () => {
     /ERR_PACKAGE_PATH_NOT_EXPORTED|web-ifc-api-node\.js/
   );
 });
+
+test('parser reports when extracted text is clipped', async () => {
+  const source = 'A'.repeat(15000);
+  const result = await extractFileContent('large.txt', Buffer.from(source));
+
+  assert.equal(result.truncated, true);
+  assert.equal(result.source_chars, 15000);
+  assert.equal(result.returned_chars, result.text.length);
+  assert.match(result.text, /extracted content clipped/);
+});
+
+test('parser reports complete extracted text without false truncation', async () => {
+  const source = 'A short complete document.';
+  const result = await extractFileContent('small.txt', Buffer.from(source));
+
+  assert.equal(result.truncated, false);
+  assert.equal(result.source_chars, source.length);
+  assert.equal(result.returned_chars, source.length);
+  assert.equal(result.text, source);
+});
