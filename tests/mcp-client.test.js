@@ -71,6 +71,7 @@ test('ordinary MCP failure does not prevent another server initializing', async 
   assert.equal(bridge.connections.length, 1);
   assert.equal(bridge.connections[0].server.name, 'available');
   assert.equal(tools.length, 1);
+  assert.match(bridge.getAvailabilityNotice(), /unavailable/i);
 });
 
 test('MCP initialization stops after WebSocket disconnect', async () => {
@@ -486,6 +487,20 @@ test('MCP discovery rejects malformed pagination cursors', async (t) => {
   }
 });
 
+
+
+test('MCP discovery reports an incomplete catalogue after the pagination limit', async () => {
+  const pages = Array.from({ length: 20 }, (_, index) => ({
+    tools: [],
+    nextCursor: `cursor-${index + 1}`,
+  }));
+
+  const { bridge, getListCalls } = await bridgeForListPages(pages);
+
+  assert.equal(getListCalls(), 20);
+  assert.equal(bridge.connections.length, 1);
+  assert.match(bridge.getAvailabilityNotice(), /catalogue may be incomplete/i);
+});
 
 async function bridgeForCallResult(toolResult) {
   const session = makeSession(oneServer());

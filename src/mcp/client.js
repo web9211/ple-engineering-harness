@@ -130,6 +130,24 @@ export class McpBridge {
     this.toolIndex = new Map();
     this.exposed = [];
     this.requestSequence = 0;
+    this.discoveryIssues = [];
+  }
+
+  getAvailabilityNotice() {
+    if (this.discoveryIssues.length === 0) return '';
+
+    const details = this.discoveryIssues.map((issue) => {
+      if (issue.reason === 'initialization_failed') {
+        return `- ${issue.server}: initialization failed; its tools are unavailable.`;
+      }
+      return `- ${issue.server}: tool discovery reached a safety limit; its catalogue may be incomplete.`;
+    });
+
+    return [
+      'MCP AVAILABILITY WARNING:',
+      ...details,
+      'Do not claim that all configured MCP sources or tools were inspected. Treat missing capabilities and unavailable results as limitations, and report them when relevant.',
+    ].join('\n');
   }
 
   async #post(server, state, payload) {
@@ -225,7 +243,13 @@ export class McpBridge {
       if (this.session.closed || this.session.cancelled || this.session.abortController.signal.aborted) {
         throw this.session.abortController.signal.reason || new Error('Task session is no longer active');
       }
-      if (!server.url) continue;
+      if (!server.url) {
+        this.discoveryIssues.push({
+          server: String(server.name || 'unnamed MCP server'),
+          reason: 'initialization_failed',
+        });
+        continue;
+      }
       const state = { server, sessionId: null, protocolVersion: null, tools: [] };
       try {
         const initialized = await this.#post(server, state, {
@@ -302,6 +326,10 @@ export class McpBridge {
           state.tools.push(...result.tools);
           if (state.tools.length >= MAX_DISCOVERED_TOOLS) {
             state.tools = state.tools.slice(0, MAX_DISCOVERED_TOOLS);
+            this.discoveryIssues.push({
+              server: String(server.name || 'unnamed MCP server'),
+              reason: 'tool_limit',
+            });
             log.warn('MCP catalog discovery stopped at the safety cap', { server: server.name, max_tools: MAX_DISCOVERED_TOOLS });
             break;
           }
@@ -310,6 +338,10 @@ export class McpBridge {
         }
 
         if (cursor) {
+          this.discoveryIssues.push({
+            server: String(server.name || 'unnamed MCP server'),
+            reason: 'pagination_limit',
+          });
           log.warn('MCP tool discovery reached the page limit', {
             server: server.name,
             max_pages: MAX_TOOLS_LIST_PAGES,
@@ -322,6 +354,10 @@ export class McpBridge {
         if (this.session.closed || this.session.cancelled || this.session.abortController.signal.aborted) {
           throw error;
         }
+        this.discoveryIssues.push({
+          server: String(server.name || 'unnamed MCP server'),
+          reason: 'initialization_failed',
+        });
         log.warn('Could not initialize task MCP server', { server: server.name, error_type: error?.name || 'Error' });
       }
     }

@@ -37,9 +37,16 @@ export class AgentLoop {
     const mcpToolDefinitions = mcpBridge?.listToolDefinitions() || [];
     this.tools = buildTools(mcpToolDefinitions);
     this.planningTools = buildPlanningTools(mcpToolDefinitions);
+    const taskPrompt = buildTaskPrompt(session.task, discovery);
+    const mcpAvailabilityNotice = mcpBridge?.getAvailabilityNotice?.() || '';
     this.messages = [
       { role: 'system', content: SYSTEM_PROMPT },
-      { role: 'user', content: buildTaskPrompt(session.task, discovery) },
+      {
+        role: 'user',
+        content: mcpAvailabilityNotice
+          ? `${taskPrompt}\n\n${mcpAvailabilityNotice}`
+          : taskPrompt,
+      },
     ];
     this.turns = 0;
     this.toolCalls = 0;
