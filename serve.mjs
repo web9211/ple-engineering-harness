@@ -8,6 +8,7 @@ import { discoverWorkspace } from './src/workspace/discovery.js';
 import { AgentLoop } from './src/agent/loop.js';
 import { runExitGate } from './src/verification/exit-gate.js';
 import { log } from './src/utils/log.js';
+import { trackTask, drainTasks } from './src/server/task-registry.js';
 
 const config = getConfig();
 const model = new ModelClient(config);
@@ -93,7 +94,14 @@ const wss = new WebSocketServer({
   clientTracking: true,
 });
 
+const activeTasks = new Set();
+
 wss.on('connection', (ws) => {
+  if (shuttingDown) {
+    ws.close(1001, 'Server shutting down');
+    return;
+  }
+
   let started = false;
   const timer = setTimeout(() => {
     if (!started) {
@@ -109,10 +117,16 @@ wss.on('connection', (ws) => {
       try { ws.send(JSON.stringify({ type: 'error', message: 'First WebSocket frame must be valid text JSON without unpaired Unicode surrogates.' })); } finally { ws.close(); }
       return;
     }
-    handleTask(ws, task).catch((error) => {
+    if (shuttingDown) {
+      ws.close(1001, 'Server shutting down');
+      return;
+    }
+
+    const taskPromise = handleTask(ws, task).catch((error) => {
       log.error('Uncaught task promise failure', { error_type: error?.name || 'Error' });
       try { ws.send(JSON.stringify({ type: 'done', final_message: `UNVERIFIED_WITH_ERRORS: internal error (${error?.name || 'Error'}).` })); } catch { /* ignore */ }
     });
+    trackTask(activeTasks, taskPromise);
   });
   ws.on('close', () => clearTimeout(timer));
 });
@@ -122,23 +136,38 @@ wss.on('error', (error) => log.error('WebSocket server error', { error_type: err
 
 let shuttingDown = false;
 
-function shutdown(signal) {
+async function shutdown(signal) {
   if (shuttingDown) return;
   shuttingDown = true;
-  log.info('Received shutdown signal; closing WebSocket server.', { signal });
+  log.info('Received shutdown signal; draining active tasks.', { signal });
 
-  const forceTimer = setTimeout(() => {
-    for (const client of wss.clients) client.terminate();
-  }, 5000);
-
-  wss.close(() => {
-    clearTimeout(forceTimer);
-    process.exit(0);
-  });
+  const serverClosed = new Promise((resolve) => wss.close(resolve));
 
   for (const client of wss.clients) {
     if (client.readyState === 1) client.close(1001, 'Server shutting down');
   }
+
+  const drained = await drainTasks(activeTasks, 5000);
+
+  if (!drained) {
+    log.warn('Shutdown grace period expired; terminating remaining WebSocket clients.', {
+      active_tasks: activeTasks.size,
+    });
+
+    for (const client of wss.clients) client.terminate();
+    await drainTasks(activeTasks, 1000);
+  }
+
+  // Do not let a stuck connection prevent process shutdown indefinitely.
+  await Promise.race([
+    serverClosed,
+    new Promise((resolve) => setTimeout(resolve, 1000)),
+  ]);
+
+  log.info('Server shutdown sequence completed.', {
+    remaining_tasks: activeTasks.size,
+  });
+  process.exit(0);
 }
 
 process.on('SIGTERM', () => shutdown('SIGTERM'));
