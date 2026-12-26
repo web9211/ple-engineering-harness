@@ -59,3 +59,49 @@ test('parser reports complete extracted text without false truncation', async ()
   assert.equal(result.returned_chars, source.length);
   assert.equal(result.text, source);
 });
+
+test('CSV parser reports rows omitted by its extraction limit', async () => {
+  const source = Array.from(
+    { length: 605 },
+    (_, index) => `row-${index + 1},value-${index + 1}`
+  ).join('\n');
+
+  const result = await extractFileContent('large.csv', Buffer.from(source));
+
+  assert.equal(result.truncated, true);
+  assert.equal(result.omitted_rows, 5);
+  assert.equal(result.structured.rows.length, 605);
+  assert.match(result.text, /row-600/);
+  assert.doesNotMatch(result.text, /row-601/);
+});
+
+test('Excel parser reports omitted rows per sheet', async () => {
+  const XLSX = await import('xlsx');
+  const workbook = XLSX.utils.book_new();
+
+  const rowsA = Array.from({ length: 305 }, (_, i) => [`A-${i + 1}`]);
+  const rowsB = Array.from({ length: 302 }, (_, i) => [`B-${i + 1}`]);
+
+  XLSX.utils.book_append_sheet(
+    workbook,
+    XLSX.utils.aoa_to_sheet(rowsA),
+    'SheetA'
+  );
+  XLSX.utils.book_append_sheet(
+    workbook,
+    XLSX.utils.aoa_to_sheet(rowsB),
+    'SheetB'
+  );
+
+  const buffer = XLSX.write(workbook, { type: 'buffer', bookType: 'xlsx' });
+  const result = await extractFileContent('large.xlsx', buffer);
+
+  assert.equal(result.truncated, true);
+  assert.equal(result.omitted_rows, 7);
+  assert.deepEqual(result.omitted_by_sheet, {
+    SheetA: 5,
+    SheetB: 2,
+  });
+  assert.equal(result.structured.sheets.SheetA.rows.length, 305);
+  assert.equal(result.structured.sheets.SheetB.rows.length, 302);
+});

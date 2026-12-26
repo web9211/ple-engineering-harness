@@ -125,6 +125,8 @@ export async function executeTool(name, args, context) {
         text: parsed.text,
         source_chars: parsed.source_chars,
         returned_chars: parsed.returned_chars,
+        omitted_rows: parsed.omitted_rows,
+        omitted_by_sheet: parsed.omitted_by_sheet,
         parseError: parsed.parseError,
       };
     }

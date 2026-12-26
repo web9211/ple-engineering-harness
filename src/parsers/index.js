@@ -64,13 +64,29 @@ async function parseWorkbook(buffer) {
   const workbook = XLSX.read(buffer, { type: 'buffer', cellFormula: true, cellText: true, cellDates: true });
   const sheets = {};
   const blocks = [];
+  const omittedBySheet = {};
+  let omittedRows = 0;
+
   for (const name of workbook.SheetNames || []) {
     const sheet = workbook.Sheets[name];
     const rows = XLSX.utils.sheet_to_json(sheet, { header: 1, raw: true, defval: null, blankrows: false });
     sheets[name] = { rows, cells: sheet };
+
+    const omitted = Math.max(0, rows.length - 300);
+    if (omitted > 0) {
+      omittedBySheet[name] = omitted;
+      omittedRows += omitted;
+    }
+
     blocks.push(`## Sheet: ${name}\n${rows.slice(0, 300).map((r) => r.map((v) => v == null ? '' : String(v)).join(' | ')).join('\n')}`);
   }
-  return { text: blocks.join('\n\n'), structured: { kind: 'xlsx', sheets } };
+
+  return {
+    text: blocks.join('\n\n'),
+    structured: { kind: 'xlsx', sheets },
+    omitted_rows: omittedRows,
+    omitted_by_sheet: omittedBySheet,
+  };
 }
 
 async function parseDocx(buffer) {
@@ -151,13 +167,25 @@ async function parseImage(buffer, enabled) {
 
 export async function extractFileContent(path, buffer, { maxChars = 12000, enableOcr = false } = {}) {
   const ext = extname(path).toLowerCase();
-  const output = { path, size: buffer.length, kind: ext || 'unknown', text: '', structured: null, parseError: null };
+  const output = {
+    path,
+    size: buffer.length,
+    kind: ext || 'unknown',
+    text: '',
+    structured: null,
+    parseError: null,
+    extraction_truncated: false,
+    omitted_rows: 0,
+    omitted_by_sheet: {},
+  };
   try {
     if (['.txt', '.md', '.log', '.yaml', '.yml', '.json', '.xml', '.html', '.htm', '.csv', '.tsv', '.dxf'].includes(ext)) {
       const text = buffer.toString('utf8');
       if (ext === '.csv' || ext === '.tsv') {
         const rows = parseCsv(text, ext === '.tsv' ? '\t' : ',');
         output.structured = { kind: 'csv', rows };
+        output.omitted_rows = Math.max(0, rows.length - 600);
+        output.extraction_truncated = output.omitted_rows > 0;
         output.text = rows.slice(0, 600).map((row) => row.join(' | ')).join('\n');
       } else if (ext === '.json') {
         const parsed = JSON.parse(text);
@@ -176,6 +204,9 @@ export async function extractFileContent(path, buffer, { maxChars = 12000, enabl
       const parsed = await parseWorkbook(buffer);
       output.text = parsed.text;
       output.structured = parsed.structured;
+      output.omitted_rows = parsed.omitted_rows;
+      output.omitted_by_sheet = parsed.omitted_by_sheet;
+      output.extraction_truncated = parsed.omitted_rows > 0;
     } else if (ext === '.docx') output.text = await parseDocx(buffer);
     else if (ext === '.ifc') output.text = await parseIfc(buffer);
     else if (['.step', '.stp', '.iges', '.igs'].includes(ext)) output.text = await parseStep(buffer);
@@ -193,7 +224,7 @@ export async function extractFileContent(path, buffer, { maxChars = 12000, enabl
   }
   const clipped = clip(output.text, maxChars);
   output.text = clipped.text;
-  output.truncated = clipped.truncated;
+  output.truncated = Boolean(clipped.truncated || output.extraction_truncated);
   output.source_chars = clipped.source_chars;
   output.returned_chars = clipped.returned_chars;
   return output;
