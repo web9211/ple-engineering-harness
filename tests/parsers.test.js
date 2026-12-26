@@ -120,8 +120,9 @@ test('Excel parser reports omitted rows per sheet', async () => {
     SheetA: 5,
     SheetB: 2,
   });
-  assert.equal(result.structured.sheets.SheetA.rows.length, 305);
-  assert.equal(result.structured.sheets.SheetB.rows.length, 302);
+  assert.equal(result.structured.sheets.SheetA.rows.length, 300);
+  assert.equal(result.structured.sheets.SheetB.rows.length, 300);
+  assert.equal(result.omitted_sheets, 0);
 });
 
 test('parseCsv rejects characters after a closing quote', () => {
@@ -146,4 +147,29 @@ test('parseCsv supports escaped quotes and quoted newlines', () => {
       ['Beam', 'grade "A",\nstructural steel'],
     ]
   );
+});
+
+
+test('Excel parser limits worksheet count and reports omitted sheets', async () => {
+  const XLSX = await import('xlsx');
+  const workbook = XLSX.utils.book_new();
+
+  for (let i = 0; i < 21; i++) {
+    XLSX.utils.book_append_sheet(
+      workbook,
+      XLSX.utils.aoa_to_sheet([['header'], [`value-${i}`]]),
+      `Sheet${i}`
+    );
+  }
+
+  const buffer = XLSX.write(workbook, {
+    type: 'buffer',
+    bookType: 'xlsx',
+  });
+
+  const result = await extractFileContent('many-sheets.xlsx', buffer);
+
+  assert.equal(result.omitted_sheets, 1);
+  assert.equal(Object.keys(result.structured.sheets).length, 20);
+  assert.equal(result.truncated, true);
 });

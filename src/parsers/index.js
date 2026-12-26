@@ -112,31 +112,79 @@ async function parsePdf(buffer) {
 async function parseWorkbook(buffer) {
   const mod = await import('xlsx');
   const XLSX = mod.default?.read ? mod.default : mod;
-  const workbook = XLSX.read(buffer, { type: 'buffer', cellFormula: true, cellText: true, cellDates: true });
+
+  const MAX_SHEETS = 20;
+  const MAX_ROWS = 300;
+
+  // Read workbook metadata first, without parsing worksheet contents.
+  const metadata = XLSX.read(buffer, {
+    type: 'buffer',
+    bookSheets: true,
+  });
+
+  const allSheetNames = metadata.SheetNames || [];
+  const selectedNames = allSheetNames.slice(0, MAX_SHEETS);
+  const omittedSheets = Math.max(0, allSheetNames.length - selectedNames.length);
+
+  // Parse only the selected worksheets and a bounded number of rows.
+  const workbook = selectedNames.length
+    ? XLSX.read(buffer, {
+        type: 'buffer',
+        sheets: selectedNames,
+        sheetRows: MAX_ROWS,
+        cellFormula: true,
+        cellText: true,
+        cellDates: true,
+      })
+    : { SheetNames: [], Sheets: {} };
+
   const sheets = {};
   const blocks = [];
   const omittedBySheet = {};
   let omittedRows = 0;
 
-  for (const name of workbook.SheetNames || []) {
+  for (const name of selectedNames) {
     const sheet = workbook.Sheets[name];
-    const rows = XLSX.utils.sheet_to_json(sheet, { header: 1, raw: true, defval: null, blankrows: false });
-    sheets[name] = { rows, cells: sheet };
+    if (!sheet) continue;
 
-    const omitted = Math.max(0, rows.length - 300);
-    if (omitted > 0) {
-      omittedBySheet[name] = omitted;
-      omittedRows += omitted;
+    const originalRef = sheet['!fullref'] || sheet['!ref'];
+    if (originalRef) {
+      const range = XLSX.utils.decode_range(originalRef);
+      const totalRows = range.e.r - range.s.r + 1;
+      const omitted = Math.max(0, totalRows - MAX_ROWS);
+
+      if (omitted > 0) {
+        omittedBySheet[name] = omitted;
+        omittedRows += omitted;
+      }
     }
 
-    blocks.push(`## Sheet: ${name}\n${rows.slice(0, 300).map((r) => r.map((v) => v == null ? '' : String(v)).join(' | ')).join('\n')}`);
+    const rows = XLSX.utils.sheet_to_json(sheet, {
+      header: 1,
+      raw: true,
+      defval: null,
+      blankrows: false,
+    });
+
+    sheets[name] = { rows, cells: sheet };
+
+    blocks.push(
+      `## Sheet: ${name}\n${rows.map((r) =>
+        r.map((v) => v == null ? '' : String(v)).join(' | ')
+      ).join('\n')}`
+    );
   }
 
   return {
     text: blocks.join('\n\n'),
-    structured: { kind: 'xlsx', sheets },
+    structured: {
+      kind: 'xlsx',
+      sheets,
+      omitted_sheets: omittedSheets,
+    },
     omitted_rows: omittedRows,
     omitted_by_sheet: omittedBySheet,
+    omitted_sheets: omittedSheets,
   };
 }
 
@@ -228,6 +276,7 @@ export async function extractFileContent(path, buffer, { maxChars = 12000, enabl
     extraction_truncated: false,
     omitted_rows: 0,
     omitted_by_sheet: {},
+    omitted_sheets: 0,
   };
   try {
     if (['.txt', '.md', '.log', '.yaml', '.yml', '.json', '.xml', '.html', '.htm', '.csv', '.tsv', '.dxf'].includes(ext)) {
@@ -257,7 +306,8 @@ export async function extractFileContent(path, buffer, { maxChars = 12000, enabl
       output.structured = parsed.structured;
       output.omitted_rows = parsed.omitted_rows;
       output.omitted_by_sheet = parsed.omitted_by_sheet;
-      output.extraction_truncated = parsed.omitted_rows > 0;
+      output.omitted_sheets = parsed.omitted_sheets;
+      output.extraction_truncated = parsed.omitted_rows > 0 || parsed.omitted_sheets > 0;
     } else if (ext === '.docx') output.text = await parseDocx(buffer);
     else if (ext === '.ifc') output.text = await parseIfc(buffer);
     else if (['.step', '.stp', '.iges', '.igs'].includes(ext)) output.text = await parseStep(buffer);
