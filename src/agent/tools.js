@@ -261,7 +261,7 @@ export async function executeTool(name, args, context) {
       };
     }
     return {
-      ok: result?.ok !== false,
+      ok: result?.ok !== false && result?.isError !== true,
       result,
       workspace_guard: guard,
     };
