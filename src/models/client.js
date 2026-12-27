@@ -87,6 +87,14 @@ function isContextWindowError(error) {
   return /context[_ -]?length|maximum context|too many tokens|input is too long|prompt is too long/i.test(error.message || '');
 }
 
+function safeErrorMessage(error) {
+  return String(error?.message || 'Unknown model error')
+    .replace(/Bearer\s+[^\s,;]+/gi, 'Bearer [REDACTED]')
+    .replace(/(api[_-]?key|token|authorization)(\s*[=:]\s*)[^\s,;]+/gi, '$1$2[REDACTED]')
+    .replace(/https?:\/\/[^\s]+/gi, '[URL]')
+    .slice(0, 600);
+}
+
 export class ModelClient {
   constructor(config) {
     this.config = config;
@@ -237,6 +245,9 @@ export class ModelClient {
               attempt: attempt + 1,
               wait_ms: wait,
               error_type: error?.name || 'Error',
+              error_message: safeErrorMessage(error),
+              http_status: Number.isInteger(error?.status) ? error.status : undefined,
+              error_code: typeof error?.code === 'string' ? error.code.slice(0, 80) : undefined,
             });
             await sleep(wait, externalSignal);
           }
