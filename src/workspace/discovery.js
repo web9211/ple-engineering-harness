@@ -8,6 +8,9 @@ const TEXT_EXTENSIONS = new Set([
   '.png', '.jpg', '.jpeg', '.webp', '.bmp', '.tif', '.tiff',
 ]);
 const REVISION_HINT = /final|rev(?:ision)?[\s._-]*[a-z0-9]+|errata|addendum|amendment|supersed|issued|latest|change[\s._-]*notice/i;
+const MAX_DISCOVERY_FILES = 200;
+const MAX_DISCOVERY_BYTES = 100 * 1024 * 1024;
+const MAX_INVENTORY_ENTRIES = 1000;
 
 export function mtimeToEpochMs(value) {
   if (typeof value === 'number' && Number.isFinite(value)) {
@@ -51,24 +54,51 @@ export async function discoverWorkspace(session, snapshot, config) {
       || mtimeToEpochMs(b.mtime) - mtimeToEpochMs(a.mtime)
       || a.path.localeCompare(b.path),
   );
-  const ordered = [
-    ...revisionFiles,
-    ...regularFiles.filter((file) => !REVISION_HINT.test(file.path)).sort((a, b) => a.path.localeCompare(b.path)),
-  ];
+  const ordered = [...regularFiles].sort((a, b) =>
+    revisionScore(b.path) - revisionScore(a.path)
+      || mtimeToEpochMs(b.mtime) - mtimeToEpochMs(a.mtime)
+      || a.path.localeCompare(b.path),
+  );
   const parsedFiles = [];
   const parseErrors = [];
+  let discoveryFilesRead = 0;
+  let discoveryBytesRead = 0;
+  let skippedByFileLimit = 0;
+  let skippedByByteLimit = 0;
+  let skippedByFileSize = 0;
+
   for (const file of ordered) {
     if (!TEXT_EXTENSIONS.has(file.ext)) continue;
-    if (file.size > 10 * 1024 * 1024) {
-      parseErrors.push({ path: file.path, error: 'Over 10 MB protocol read limit; inspect via task shell or MCP tool.' });
+
+    if (discoveryFilesRead >= MAX_DISCOVERY_FILES) {
+      skippedByFileLimit += 1;
       continue;
     }
+
+    if (file.size > 10 * 1024 * 1024) {
+      skippedByFileSize += 1;
+      parseErrors.push({ path: file.path, error: 'Over 10 MB per-file read limit; inspect via task tools.' });
+      continue;
+    }
+
+    if (discoveryBytesRead + file.size > MAX_DISCOVERY_BYTES) {
+      skippedByByteLimit += 1;
+      continue;
+    }
+
+    discoveryFilesRead += 1;
+    discoveryBytesRead += file.size;
+
     try {
-      const { buffer } = await session.readFile(file.path);
+      const { buffer, truncated } = await session.readFile(file.path);
       const parsed = await extractFileContent(file.path, buffer, {
         maxChars: config.maxFileContextChars,
         enableOcr: config.enableOcr,
       });
+      if (truncated) {
+        parsed.truncated = true;
+        parsed.parseError = parsed.parseError || 'File read was truncated by the task protocol limit.';
+      }
       parsedFiles.push(parsed);
       if (parsed.parseError) parseErrors.push({ path: file.path, error: parsed.parseError });
     } catch (error) {
@@ -76,8 +106,24 @@ export async function discoverWorkspace(session, snapshot, config) {
     }
   }
 
+  const skippedSummary = [];
+  if (skippedByFileLimit) skippedSummary.push(`${skippedByFileLimit} supported files skipped after the ${MAX_DISCOVERY_FILES}-file discovery limit`);
+  if (skippedByByteLimit) skippedSummary.push(`${skippedByByteLimit} supported files skipped because the ${Math.round(MAX_DISCOVERY_BYTES / 1024 / 1024)} MB aggregate read budget would be exceeded`);
+  if (skippedByFileSize) skippedSummary.push(`${skippedByFileSize} files skipped because they exceed the 10 MB per-file read limit`);
+  if (skippedSummary.length) {
+    parseErrors.push({
+      path: '[workspace discovery budget]',
+      error: skippedSummary.join('; ') + '. Use task tools to inspect omitted files. Revision candidates were prioritized, but discovery is incomplete.',
+    });
+  }
 
-  const inventory = files.map((file) => `${file.path}\t${file.size} bytes\tsha256:${file.hash.slice(0, 12)}`).join('\n');
+  const inventoryEntries = files.slice(0, MAX_INVENTORY_ENTRIES);
+  const inventory = [
+    ...inventoryEntries.map((file) => `${file.path}\t${file.size} bytes\tsha256:${file.hash.slice(0, 12)}`),
+    ...(files.length > inventoryEntries.length
+      ? [`[${files.length - inventoryEntries.length} additional workspace entries omitted from this inventory preview]`]
+      : []),
+  ].join('\n');
   const revisionText = revisionFiles.length
     ? revisionFiles.map((file, index) => {
       const timestamp = mtimeToEpochMs(file.mtime);
@@ -98,8 +144,31 @@ export async function discoverWorkspace(session, snapshot, config) {
     const last = context.slice(-Math.floor(config.maxContextChars * 0.33));
     context = `${first}\n\n[Context clipped. Use read_file/exec/MCP to inspect omitted source files.]\n\n${last}`;
   }
-  log.info('Workspace discovery completed', { file_count: files.length, parsed_count: parsedFiles.length, revision_candidates: revisionFiles.length, parse_warnings: parseErrors.length });
-  return { files, parsedFiles, parseErrors, revisionFiles, context };
+  log.info('Workspace discovery completed', {
+    file_count: files.length,
+    parsed_count: parsedFiles.length,
+    discovery_bytes_read: discoveryBytesRead,
+    skipped_by_file_limit: skippedByFileLimit,
+    skipped_by_byte_limit: skippedByByteLimit,
+    skipped_by_file_size: skippedByFileSize,
+    revision_candidates: revisionFiles.length,
+    parse_warnings: parseErrors.length,
+  });
+  return {
+    files,
+    parsedFiles,
+    parseErrors,
+    revisionFiles,
+    context,
+    discovery: {
+      files_read: discoveryFilesRead,
+      bytes_read: discoveryBytesRead,
+      skipped_by_file_limit: skippedByFileLimit,
+      skipped_by_byte_limit: skippedByByteLimit,
+      skipped_by_file_size: skippedByFileSize,
+      incomplete: skippedByFileLimit > 0 || skippedByByteLimit > 0 || skippedByFileSize > 0,
+    },
+  };
 }
 
 export async function readTaskFile(session, path, config) {

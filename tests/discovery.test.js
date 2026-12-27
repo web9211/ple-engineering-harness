@@ -60,3 +60,98 @@ test('discovery inventories but does not read symlink files', async () => {
   assert.equal(result.parsedFiles.length, 1);
   assert.equal(result.revisionFiles.some((file) => file.kind === 'symlink'), false);
 });
+
+
+test('workspace discovery caps supported files and reports omitted files', async () => {
+  const entries = Array.from({ length: 205 }, (_, index) => [
+    `file-${String(index).padStart(3, '0')}.txt`,
+    {
+      hash: 'a'.repeat(64),
+      size: 10,
+      mtime: '2026-12-25 10:00:00.000000000 +0000',
+      kind: 'file',
+    },
+  ]);
+  const reads = [];
+  const result = await discoverWorkspace({
+    async readFile(path) {
+      reads.push(path);
+      return { buffer: Buffer.from('small test file') };
+    },
+  }, { map: new Map(entries) }, {
+    maxFileContextChars: 1000,
+    maxContextChars: 50000,
+    enableOcr: false,
+  });
+
+  assert.equal(reads.length, 200);
+  assert.equal(result.discovery.files_read, 200);
+  assert.equal(result.discovery.skipped_by_file_limit, 5);
+  assert.equal(result.discovery.incomplete, true);
+  assert.match(result.context, /5 supported files skipped/);
+});
+
+test('workspace discovery enforces the aggregate byte budget', async () => {
+  const entries = Array.from({ length: 11 }, (_, index) => [
+    `file-${String(index).padStart(2, '0')}.txt`,
+    {
+      hash: 'a'.repeat(64),
+      size: 10 * 1024 * 1024,
+      mtime: '2026-12-25 10:00:00.000000000 +0000',
+      kind: 'file',
+    },
+  ]);
+  const reads = [];
+  const result = await discoverWorkspace({
+    async readFile(path) {
+      reads.push(path);
+      return { buffer: Buffer.from('small test file') };
+    },
+  }, { map: new Map(entries) }, {
+    maxFileContextChars: 1000,
+    maxContextChars: 10000,
+    enableOcr: false,
+  });
+
+  assert.equal(reads.length, 10);
+  assert.equal(result.discovery.bytes_read, 100 * 1024 * 1024);
+  assert.equal(result.discovery.skipped_by_byte_limit, 1);
+  assert.equal(result.discovery.incomplete, true);
+  assert.match(result.context, /aggregate read budget/);
+});
+
+test('workspace discovery keeps revision candidates ahead of ordinary files under its cap', async () => {
+  const entries = [
+    ['ordinary.txt', {
+      hash: 'a'.repeat(64), size: 10,
+      mtime: '2026-12-25 10:00:00.000000000 +0000', kind: 'file',
+    }],
+    ['drawing_final.txt', {
+      hash: 'b'.repeat(64), size: 10,
+      mtime: '2026-12-25 10:00:00.000000000 +0000', kind: 'file',
+    }],
+    ...Array.from({ length: 200 }, (_, index) => [
+      `a-other-${String(index).padStart(3, '0')}.txt`,
+      {
+        hash: 'c'.repeat(64), size: 10,
+        mtime: '2026-12-25 10:00:00.000000000 +0000', kind: 'file',
+      },
+    ]),
+  ];
+  const reads = [];
+  const result = await discoverWorkspace({
+    async readFile(path) {
+      reads.push(path);
+      return { buffer: Buffer.from('small test file') };
+    },
+  }, { map: new Map(entries) }, {
+    maxFileContextChars: 1000,
+    maxContextChars: 50000,
+    enableOcr: false,
+  });
+
+  assert.equal(reads.length, 200);
+  assert.equal(reads[0], 'drawing_final.txt');
+  assert.equal(reads.includes('ordinary.txt'), false);
+  assert.equal(result.discovery.skipped_by_file_limit, 2);
+});
