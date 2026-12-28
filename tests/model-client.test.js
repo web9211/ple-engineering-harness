@@ -259,3 +259,148 @@ test('ModelClient rejects malformed non-streaming tool calls', async () => {
     await mock.close();
   }
 });
+
+
+test('ModelClient retries OpenRouter then falls back to Groq', async () => {
+  const order = [];
+
+  const openrouter = await mockServer((req, res) => {
+    order.push('openrouter');
+    res.writeHead(503, { 'content-type': 'text/plain' });
+    res.end('temporary unavailable');
+  });
+
+  const groq = await mockServer((req, res) => {
+    order.push('groq');
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({
+      choices: [{
+        message: { role: 'assistant', content: 'Groq response' },
+        finish_reason: 'stop',
+      }],
+    }));
+  });
+
+  try {
+    const client = new ModelClient(config([
+      { name: 'openrouter', baseUrl: openrouter.url, apiKey: 'or-secret', model: 'or-model' },
+      { name: 'groq', baseUrl: groq.url, apiKey: 'groq-secret', model: 'groq-model' },
+    ], {
+      modelProviderCycles: 1,
+      modelRetryWaitsMs: [0, 0],
+    }));
+
+    const result = await client.chat(
+      [{ role: 'user', content: 'Test provider fallback' }],
+      [],
+      { requestTimeoutMs: 5000 },
+    );
+
+    assert.equal(result.provider, 'groq');
+    assert.deepEqual(order, ['openrouter', 'openrouter', 'groq']);
+  } finally {
+    await Promise.all([openrouter.close(), groq.close()]);
+  }
+});
+
+test('ModelClient cycles back to the first provider', async () => {
+  const order = [];
+  let openrouterRequests = 0;
+
+  const openrouter = await mockServer((req, res) => {
+    order.push('openrouter');
+    openrouterRequests++;
+
+    if (openrouterRequests <= 2) {
+      res.writeHead(503, { 'content-type': 'text/plain' });
+      res.end('temporary unavailable');
+      return;
+    }
+
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({
+      choices: [{
+        message: { role: 'assistant', content: 'Recovered OpenRouter response' },
+        finish_reason: 'stop',
+      }],
+    }));
+  });
+
+  const groq = await mockServer((req, res) => {
+    order.push('groq');
+    res.writeHead(503, { 'content-type': 'text/plain' });
+    res.end('temporary unavailable');
+  });
+
+  try {
+    const client = new ModelClient(config([
+      { name: 'openrouter', baseUrl: openrouter.url, apiKey: 'or-secret', model: 'or-model' },
+      { name: 'groq', baseUrl: groq.url, apiKey: 'groq-secret', model: 'groq-model' },
+    ], {
+      modelProviderCycles: 2,
+      modelProviderCycleWaitMs: 0,
+      modelRetryWaitsMs: [0, 0],
+    }));
+
+    const result = await client.chat(
+      [{ role: 'user', content: 'Test provider recovery cycle' }],
+      [],
+      { requestTimeoutMs: 5000 },
+    );
+
+    assert.equal(result.provider, 'openrouter');
+    assert.deepEqual(order, [
+      'openrouter', 'openrouter',
+      'groq', 'groq',
+      'openrouter',
+    ]);
+  } finally {
+    await Promise.all([openrouter.close(), groq.close()]);
+  }
+});
+
+test('ModelClient stops after the configured provider-cycle limit', async () => {
+  const order = [];
+
+  const openrouter = await mockServer((req, res) => {
+    order.push('openrouter');
+    res.writeHead(503, { 'content-type': 'text/plain' });
+    res.end('temporary unavailable');
+  });
+
+  const groq = await mockServer((req, res) => {
+    order.push('groq');
+    res.writeHead(503, { 'content-type': 'text/plain' });
+    res.end('temporary unavailable');
+  });
+
+  try {
+    const client = new ModelClient(config([
+      { name: 'openrouter', baseUrl: openrouter.url, apiKey: 'or-secret', model: 'or-model' },
+      { name: 'groq', baseUrl: groq.url, apiKey: 'groq-secret', model: 'groq-model' },
+    ], {
+      modelProviderCycles: 2,
+      modelProviderCycleWaitMs: 0,
+      modelRetryWaitsMs: [0, 0],
+    }));
+
+    await assert.rejects(
+      () => client.chat(
+        [{ role: 'user', content: 'Test bounded provider cycles' }],
+        [],
+        { requestTimeoutMs: 5000 },
+      ),
+      /HTTP 503/,
+    );
+
+    assert.equal(order.length, 8);
+    assert.deepEqual(order, [
+      'openrouter', 'openrouter',
+      'groq', 'groq',
+      'openrouter', 'openrouter',
+      'groq', 'groq',
+    ]);
+  } finally {
+    await Promise.all([openrouter.close(), groq.close()]);
+  }
+});

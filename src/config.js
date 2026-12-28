@@ -8,7 +8,11 @@ export function getConfig() {
   const officialBase = process.env.MODEL_BASE_URL || process.env.OPENAI_BASE_URL || '';
   const officialKey = process.env.MODEL_API_KEY || process.env.OPENAI_API_KEY || '';
   const officialRequested = Boolean(officialBase || officialKey);
-  const officialMode = officialRequested;
+  const providerFallbackEnabled =
+    process.env.ENABLE_PROVIDER_FALLBACK === '1' &&
+    Boolean(process.env.OPENROUTER_API_KEY) &&
+    Boolean(process.env.GROQ_API_KEY);
+  const officialMode = officialRequested && !providerFallbackEnabled;
   return {
     port: num('PORT', 8765, 1, 65535),
     maxAgentTurns: num('MAX_AGENT_TURNS', 48, 4, 120),
@@ -19,6 +23,11 @@ export function getConfig() {
     modelTimeoutMs: num('MODEL_TIMEOUT_MS', 1740000, 30000, 1800000),
     enableOcr: process.env.ENABLE_OCR === '1',
     officialMode,
+    providerFallbackEnabled,
+    modelProviderCycles: providerFallbackEnabled
+      ? num('MODEL_PROVIDER_CYCLES', 2, 1, 5)
+      : 1,
+    modelProviderCycleWaitMs: num('MODEL_PROVIDER_CYCLE_WAIT_MS', 10000, 0, 60000),
     providers: officialMode && officialBase && officialKey
       ? [{
           name: 'official-evaluator-model',

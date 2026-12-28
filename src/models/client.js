@@ -87,6 +87,14 @@ function isContextWindowError(error) {
   return /context[_ -]?length|maximum context|too many tokens|input is too long|prompt is too long/i.test(error.message || '');
 }
 
+function safeErrorMessage(error) {
+  return String(error?.message || 'Unknown model error')
+    .replace(/Bearer\s+[^\s,;]+/gi, 'Bearer [REDACTED]')
+    .replace(/(api[_-]?key|token|authorization)(\s*[=:]\s*)[^\s,;]+/gi, '$1$2[REDACTED]')
+    .replace(/https?:\/\/[^\s]+/gi, '[URL]')
+    .slice(0, 600);
+}
+
 export class ModelClient {
   constructor(config) {
     this.config = config;
@@ -184,78 +192,112 @@ export class ModelClient {
     let lastError;
     let contextTrimAttempted = false;
 
-    for (let providerIndex = 0; providerIndex < this.providers.length; providerIndex++) {
-      const provider = this.providers[providerIndex];
-      for (let attempt = 0; attempt < RETRY_WAITS_MS.length; attempt++) {
-        const remainingMs = deadline - Date.now();
+    const maxCycles = Math.max(1, Number(this.config.modelProviderCycles) || 1);
+    const cycleWaitMs = Math.max(0, Number(this.config.modelProviderCycleWaitMs) || 0);
+    const retryWaits = Array.isArray(this.config.modelRetryWaitsMs)
+      && this.config.modelRetryWaitsMs.length
+      ? this.config.modelRetryWaitsMs.map((value) =>
+          Math.max(0, Number(value) || 0))
+      : RETRY_WAITS_MS;
 
-        if (remainingMs < 1000) {
-          lastError ||= new Error('Model request deadline exhausted before another attempt');
-          break;
-        }
+    for (let cycle = 0; cycle < maxCycles; cycle++) {
+      for (let providerIndex = 0; providerIndex < this.providers.length; providerIndex++) {
+        const provider = this.providers[providerIndex];
 
-        try {
-          const result = await this.#oneCall(
-            provider,
-            messages,
-            tools,
-            requestExtra,
-            externalSignal,
-            remainingMs
-          );
-          result.provider = provider.name;
-          result.model = provider.model;
-          return result;
-        } catch (error) {
-          lastError = error;
-          if (externalSignal?.aborted) throw error;
-          if (!contextTrimAttempted && isContextWindowError(error) && trimOldToolOutputs(messages)) {
-            contextTrimAttempted = true;
-            log.warn('Model context limit reached; trimmed older tool outputs and will retry', { provider: provider.name });
-            attempt = -1;
-            continue;
+        for (let attempt = 0; attempt < retryWaits.length; attempt++) {
+          const remainingMs = deadline - Date.now();
+
+          if (remainingMs < 1000) {
+            lastError ||= new Error('Model request deadline exhausted before another attempt');
+            break;
           }
-          const retryable = error instanceof ModelHttpError
-            ? RETRYABLE_STATUS.has(error.status)
-            : !/401|403|invalid_request|unsupported.*tool/i.test(error.message);
-          if (!retryable) break;
-          if (attempt < RETRY_WAITS_MS.length - 1) {
-            const wait = Math.min(120000, error.retryAfterMs || RETRY_WAITS_MS[attempt]);
-            const timeRemaining = deadline - Date.now();
 
-            if (timeRemaining <= wait + 1000) {
-              log.warn('Skipping model retry because its delay exceeds the remaining task budget', {
+          try {
+            const result = await this.#oneCall(
+              provider,
+              messages,
+              tools,
+              requestExtra,
+              externalSignal,
+              remainingMs
+            );
+            result.provider = provider.name;
+            result.model = provider.model;
+            return result;
+          } catch (error) {
+            lastError = error;
+            if (externalSignal?.aborted) throw error;
+
+            if (!contextTrimAttempted && isContextWindowError(error) && trimOldToolOutputs(messages)) {
+              contextTrimAttempted = true;
+              log.warn('Model context limit reached; trimmed older tool outputs and will retry', {
                 provider: provider.name,
-                remaining_ms: Math.max(0, timeRemaining),
-                wait_ms: wait,
               });
-              break;
+              attempt = -1;
+              continue;
             }
 
-            log.warn('Retrying transient model failure; partial output discarded', {
-              provider: provider.name,
-              attempt: attempt + 1,
-              wait_ms: wait,
-              error_type: error?.name || 'Error',
-            });
-            await sleep(wait, externalSignal);
+            const retryable = error instanceof ModelHttpError
+              ? RETRYABLE_STATUS.has(error.status)
+              : !/401|403|invalid_request|unsupported.*tool/i.test(error.message);
+
+            if (!retryable) break;
+
+            if (attempt < retryWaits.length - 1) {
+              const wait = Math.min(120000, error.retryAfterMs || retryWaits[attempt]);
+              const timeRemaining = deadline - Date.now();
+
+              if (timeRemaining <= wait + 1000) {
+                log.warn('Skipping model retry because its delay exceeds the remaining task budget', {
+                  provider: provider.name,
+                  remaining_ms: Math.max(0, timeRemaining),
+                  wait_ms: wait,
+                });
+                break;
+              }
+
+              log.warn('Retrying transient model failure; partial output discarded', {
+                provider: provider.name,
+                attempt: attempt + 1,
+                wait_ms: wait,
+                error_type: error?.name || 'Error',
+                error_message: safeErrorMessage(error),
+                http_status: Number.isInteger(error?.status) ? error.status : undefined,
+                error_code: typeof error?.code === 'string' ? error.code.slice(0, 80) : undefined,
+              });
+
+              await sleep(wait, externalSignal);
+            }
           }
+        }
+
+        if (deadline - Date.now() < 1000) break;
+
+        if (providerIndex + 1 < this.providers.length) {
+          log.warn('Model provider exhausted; trying configured fallback', {
+            provider: provider.name,
+            next_provider: this.providers[providerIndex + 1].name,
+            cycle: cycle + 1,
+          });
         }
       }
 
-      if (deadline - Date.now() < 1000) {
-        break;
-      }
+      if (deadline - Date.now() < 1000 || cycle + 1 >= maxCycles) break;
 
-      if (this.config.officialMode) break;
+      if (cycleWaitMs > 0) {
+        const remainingMs = deadline - Date.now();
+        if (remainingMs <= cycleWaitMs + 1000) break;
 
-      if (providerIndex + 1 < this.providers.length) {
-        log.warn('Model provider exhausted; trying configured fallback', {
-          provider: provider.name,
-          next_provider: this.providers[providerIndex + 1].name,
+        log.warn('Model provider cycle exhausted; restarting provider chain', {
+          next_provider: this.providers[0]?.name,
+          next_cycle: cycle + 2,
+          wait_ms: cycleWaitMs,
         });
+
+        await sleep(cycleWaitMs, externalSignal);
       }
     }
+
     throw lastError || new Error('All configured model providers failed');
   }
 }
