@@ -60,6 +60,23 @@ test('task plan requires an exact evidence quote and path-specific permission fo
 });
 
 
+
+test('new deliverable filenames may be chosen when supported by their evidence', () => {
+  const baseline = { map: new Map() };
+  const evidence = 'The contractor shall deliver a final calculation report.';
+  const result = validatePlan({
+    deliverables: [
+      { path: 'outputs/calculation-report.xlsx', action: 'create', evidence },
+      { path: 'unrelated-personal-notes.txt', action: 'create', evidence },
+    ],
+  }, 'Please deliver a final calculation report.', [
+    { path: 'spec.pdf', text: evidence },
+  ], baseline, '/app');
+
+  assert.deepEqual(result.approved.map((item) => item.path), ['outputs/calculation-report.xlsx']);
+  assert.equal(result.rejected.length, 1);
+});
+
 test('baseline is held in memory and does not create or read a workspace backup file', async () => {
   let command = '';
   const session = {

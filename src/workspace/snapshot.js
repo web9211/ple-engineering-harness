@@ -150,6 +150,16 @@ function containsExactPath(text, path) {
   return pattern.test(text);
 }
 
+function newFileNameMatchesEvidence(path, evidence) {
+  const filename = path.split('/').pop() || '';
+  const stem = filename.replace(/\\.[^.]+$/, '').toLowerCase();
+  const nameTokens = stem.split(/[^a-z0-9]+/).filter((token) => token.length >= 3);
+  const evidenceTokens = new Set(
+    String(evidence || '').toLowerCase().split(/[^a-z0-9]+/).filter((token) => token.length >= 3)
+  );
+  return nameTokens.length > 0 && nameTokens.some((token) => evidenceTokens.has(token));
+}
+
 function hasPathSpecificDeleteIntent(instruction, path) {
   return String(instruction || '')
     .split(/[\n!?;]+|\.\s+/)
@@ -174,7 +184,7 @@ export function validatePlan(plan, instruction, parsedFiles, baseline, workdir) 
     const existed = Boolean(existingMeta);
 
     const actionAllowed = item.action === 'create'
-      ? !existed
+      ? !existed && newFileNameMatchesEvidence(item.path, quote)
       : item.action === 'modify'
         ? existed && existingMeta?.kind !== 'symlink' && pathWasNamed
         : existed && pathWasNamed && hasPathSpecificDeleteIntent(instruction, item.path);
