@@ -303,6 +303,65 @@ test('ModelClient retries OpenRouter then falls back to Groq', async () => {
   }
 });
 
+
+test('ModelClient immediately fails over on HTTP 429 and cools down the limited provider', async () => {
+  const order = [];
+  let openrouterRequests = 0;
+
+  const openrouter = await mockServer((req, res) => {
+    order.push('openrouter');
+    openrouterRequests++;
+    res.writeHead(429, {
+      'content-type': 'application/json',
+      'retry-after': '30',
+    });
+    res.end('upstream shared pool rate limited');
+  });
+
+  const groq = await mockServer((req, res) => {
+    order.push('groq');
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({
+      choices: [{
+        message: { role: 'assistant', content: 'Groq response' },
+        finish_reason: 'stop',
+      }],
+    }));
+  });
+
+  try {
+    const client = new ModelClient(config([
+      { name: 'openrouter', baseUrl: openrouter.url, apiKey: 'or-secret', model: 'or-model' },
+      { name: 'groq', baseUrl: groq.url, apiKey: 'groq-secret', model: 'groq-model' },
+    ], {
+      modelProviderCycles: 2,
+      modelProviderCycleWaitMs: 0,
+      modelRetryWaitsMs: [0, 0],
+    }));
+
+    const first = await client.chat(
+      [{ role: 'user', content: 'Test immediate rate-limit fallback' }],
+      [],
+      { requestTimeoutMs: 5000 },
+    );
+
+    assert.equal(first.provider, 'groq');
+    assert.deepEqual(order, ['openrouter', 'groq']);
+
+    const second = await client.chat(
+      [{ role: 'user', content: 'Test provider cooldown' }],
+      [],
+      { requestTimeoutMs: 5000 },
+    );
+
+    assert.equal(second.provider, 'groq');
+    assert.equal(openrouterRequests, 1);
+    assert.deepEqual(order, ['openrouter', 'groq', 'groq']);
+  } finally {
+    await Promise.all([openrouter.close(), groq.close()]);
+  }
+});
+
 test('ModelClient cycles back to the first provider', async () => {
   const order = [];
   let openrouterRequests = 0;

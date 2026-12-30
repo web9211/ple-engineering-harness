@@ -100,6 +100,7 @@ export class ModelClient {
     this.config = config;
     configureProxy();
     this.providers = config.providers || [];
+    this.providerCooldowns = new Map();
   }
 
   get configured() { return this.providers.length > 0; }
@@ -203,6 +204,15 @@ export class ModelClient {
     for (let cycle = 0; cycle < maxCycles; cycle++) {
       for (let providerIndex = 0; providerIndex < this.providers.length; providerIndex++) {
         const provider = this.providers[providerIndex];
+        const cooldownUntil = this.providerCooldowns.get(provider.name) || 0;
+
+        if (cooldownUntil > Date.now()) {
+          log.warn('Skipping model provider during rate-limit cooldown', {
+            provider: provider.name,
+            cooldown_remaining_ms: cooldownUntil - Date.now(),
+          });
+          continue;
+        }
 
         for (let attempt = 0; attempt < retryWaits.length; attempt++) {
           const remainingMs = deadline - Date.now();
@@ -227,6 +237,16 @@ export class ModelClient {
           } catch (error) {
             lastError = error;
             if (externalSignal?.aborted) throw error;
+
+            if (error instanceof ModelHttpError && error.status === 429) {
+              const cooldownMs = error.retryAfterMs || retryWaits[attempt] || 5000;
+              this.providerCooldowns.set(provider.name, Date.now() + cooldownMs);
+              log.warn('Model provider rate-limited; switching provider and applying cooldown', {
+                provider: provider.name,
+                cooldown_ms: cooldownMs,
+              });
+              break;
+            }
 
             if (!contextTrimAttempted && isContextWindowError(error) && trimOldToolOutputs(messages)) {
               contextTrimAttempted = true;
