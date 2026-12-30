@@ -5,14 +5,11 @@ import { ModelClient, resolveProxyOptions } from '../src/models/client.js';
 
 async function mockServer(handler) {
   const server = createServer(handler);
-
   await new Promise((resolve, reject) => {
     server.once('error', reject);
     server.listen(0, '127.0.0.1', resolve);
   });
-
   const address = server.address();
-
   return {
     url: `http://127.0.0.1:${address.port}`,
     close: () => new Promise((resolve, reject) => {
@@ -24,10 +21,29 @@ async function mockServer(handler) {
 function config(providers, overrides = {}) {
   return {
     providers,
-    officialMode: false,
     modelTimeoutMs: 10000,
     modelMaxTokens: 1024,
     ...overrides,
+  };
+}
+
+function successfulResponse(res, content = 'Mock response') {
+  res.writeHead(200, { 'content-type': 'application/json' });
+  res.end(JSON.stringify({
+    choices: [{
+      message: { role: 'assistant', content },
+      finish_reason: 'stop',
+    }],
+    usage: { total_tokens: 5 },
+  }));
+}
+
+function provider(url) {
+  return {
+    name: 'groq',
+    baseUrl: url,
+    apiKey: 'test-secret',
+    model: 'openai/gpt-oss-120b',
   };
 }
 
@@ -74,10 +90,8 @@ test('proxy resolver returns no proxy when no proxy variables exist', () => {
 
 test('ModelClient sends the correct authenticated OpenAI-compatible streaming request', async () => {
   let received;
-
   const mock = await mockServer((req, res) => {
     let raw = '';
-
     req.on('data', (chunk) => { raw += chunk; });
     req.on('end', () => {
       received = {
@@ -87,46 +101,120 @@ test('ModelClient sends the correct authenticated OpenAI-compatible streaming re
         contentType: req.headers['content-type'],
         body: JSON.parse(raw),
       };
-
       res.writeHead(200, {
         'content-type': 'text/event-stream',
         'cache-control': 'no-cache',
       });
-
-      res.end(
-        'data: {"choices":[{"delta":{"content":"Mock response"},"finish_reason":"stop"}]}\n\n'
-      );
+      res.end('data: {"choices":[{"delta":{"content":"Mock response"},"finish_reason":"stop"}]}\n\n');
     });
   });
 
   try {
-    const client = new ModelClient(config([{
-      name: 'mock-provider',
-      baseUrl: `${mock.url}/v1/`,
-      apiKey: 'test-secret',
-      model: 'test-model',
-    }]));
-
-    const result = await client.chat([
-      { role: 'user', content: 'Test prompt' },
-    ]);
+    const client = new ModelClient(config([provider(`${mock.url}/v1/`)]));
+    const result = await client.chat([{ role: 'user', content: 'Test prompt' }]);
 
     assert.equal(received.method, 'POST');
     assert.equal(received.url, '/v1/chat/completions');
     assert.equal(received.authorization, 'Bearer test-secret');
     assert.equal(received.contentType, 'application/json');
-    assert.equal(received.body.model, 'test-model');
+    assert.equal(received.body.model, 'openai/gpt-oss-120b');
     assert.equal(received.body.stream, true);
-    assert.deepEqual(received.body.messages, [
-      { role: 'user', content: 'Test prompt' },
-    ]);
-    assert.deepEqual(received.body.stream_options, {
-      include_usage: true,
-    });
-
+    assert.deepEqual(received.body.messages, [{ role: 'user', content: 'Test prompt' }]);
+    assert.deepEqual(received.body.stream_options, { include_usage: true });
     assert.equal(result.message.content, 'Mock response');
-    assert.equal(result.provider, 'mock-provider');
-    assert.equal(result.model, 'test-model');
+    assert.equal(result.provider, 'groq');
+    assert.equal(result.model, 'openai/gpt-oss-120b');
+  } finally {
+    await mock.close();
+  }
+});
+
+test('ModelClient retries a temporary 429 on the same Groq provider', async () => {
+  let requestCount = 0;
+  const mock = await mockServer((req, res) => {
+    requestCount++;
+    if (requestCount === 1) {
+      res.writeHead(429, {
+        'content-type': 'application/json',
+        'retry-after': '0',
+        'x-ratelimit-remaining-requests': '50',
+        'x-ratelimit-remaining-tokens': '7000',
+        'x-ratelimit-reset-requests': '18h',
+        'x-ratelimit-reset-tokens': '20s',
+      });
+      res.end(JSON.stringify({ error: { message: 'Rate limit exceeded' } }));
+      return;
+    }
+    successfulResponse(res, 'Recovered after temporary throttling');
+  });
+
+  try {
+    const client = new ModelClient(config([provider(mock.url)], {
+      modelRetryWaitsMs: [0, 0],
+    }));
+    const result = await client.chat([{ role: 'user', content: 'Test same-provider retry' }]);
+    assert.equal(result.message.content, 'Recovered after temporary throttling');
+    assert.equal(requestCount, 2);
+    assert.deepEqual(client.providerNames, ['groq']);
+  } finally {
+    await mock.close();
+  }
+});
+
+test('ModelClient stops immediately when Groq daily request quota is exhausted', async () => {
+  let requestCount = 0;
+  const mock = await mockServer((req, res) => {
+    requestCount++;
+    res.writeHead(429, {
+      'content-type': 'application/json',
+      'retry-after': '1',
+      'x-ratelimit-remaining-requests': '0',
+      'x-ratelimit-remaining-tokens': '7000',
+      'x-ratelimit-reset-requests': '18h',
+      'x-ratelimit-reset-tokens': '20s',
+    });
+    res.end(JSON.stringify({ error: { message: 'Rate limit exceeded' } }));
+  });
+
+  try {
+    const client = new ModelClient(config([provider(mock.url)], {
+      modelRetryWaitsMs: [0, 0, 0],
+    }));
+    await assert.rejects(
+      () => client.chat([{ role: 'user', content: 'Test daily quota stop' }]),
+      (error) => error.code === 'DAILY_QUOTA_EXHAUSTED'
+        && error.name === 'DailyQuotaExceededError'
+        && error.remainingRequests === 0
+    );
+    assert.equal(requestCount, 1);
+  } finally {
+    await mock.close();
+  }
+});
+
+test('ModelClient retries transient server failures within the shared deadline', async () => {
+  let requestCount = 0;
+  const mock = await mockServer((req, res) => {
+    requestCount++;
+    if (requestCount === 1) {
+      res.writeHead(503, { 'content-type': 'text/plain' });
+      res.end('temporary unavailable');
+      return;
+    }
+    successfulResponse(res, 'Recovered after server error');
+  });
+
+  try {
+    const client = new ModelClient(config([provider(mock.url)], {
+      modelRetryWaitsMs: [0, 0],
+    }));
+    const result = await client.chat(
+      [{ role: 'user', content: 'Test transient retry' }],
+      [],
+      { requestTimeoutMs: 5000 },
+    );
+    assert.equal(result.message.content, 'Recovered after server error');
+    assert.equal(requestCount, 2);
   } finally {
     await mock.close();
   }
@@ -134,7 +222,6 @@ test('ModelClient sends the correct authenticated OpenAI-compatible streaming re
 
 test('ModelClient does not retry when the retry delay exceeds its shared deadline', async () => {
   let requestCount = 0;
-
   const mock = await mockServer((req, res) => {
     requestCount++;
     res.writeHead(503, { 'content-type': 'text/plain' });
@@ -142,13 +229,9 @@ test('ModelClient does not retry when the retry delay exceeds its shared deadlin
   });
 
   try {
-    const client = new ModelClient(config([{
-      name: 'mock-provider',
-      baseUrl: mock.url,
-      apiKey: 'test-secret',
-      model: 'test-model',
-    }]));
-
+    const client = new ModelClient(config([provider(mock.url)], {
+      modelRetryWaitsMs: [5000, 15000],
+    }));
     await assert.rejects(
       () => client.chat(
         [{ role: 'user', content: 'Test retry budget' }],
@@ -157,68 +240,20 @@ test('ModelClient does not retry when the retry delay exceeds its shared deadlin
       ),
       /HTTP 503/
     );
-
     assert.equal(requestCount, 1);
   } finally {
     await mock.close();
   }
 });
 
-test('ModelClient does not give a fallback provider a fresh full timeout', async () => {
-  let firstProviderRequests = 0;
-  let fallbackProviderRequests = 0;
-
-  const first = await mockServer((req, res) => {
-    firstProviderRequests++;
-
-    setTimeout(() => {
-      if (res.destroyed) return;
-      res.writeHead(503, { 'content-type': 'text/plain' });
-      res.end('temporary unavailable');
-    }, 850);
-  });
-
-  const fallback = await mockServer((req, res) => {
-    fallbackProviderRequests++;
-    res.writeHead(200, { 'content-type': 'application/json' });
-    res.end(JSON.stringify({
-      choices: [{
-        message: { role: 'assistant', content: 'Fallback response' },
-        finish_reason: 'stop',
-      }],
-    }));
-  });
-
-  try {
-    const client = new ModelClient(config([
-      {
-        name: 'first-provider',
-        baseUrl: first.url,
-        apiKey: 'first-secret',
-        model: 'first-model',
-      },
-      {
-        name: 'fallback-provider',
-        baseUrl: fallback.url,
-        apiKey: 'fallback-secret',
-        model: 'fallback-model',
-      },
-    ]));
-
-    await assert.rejects(
-      () => client.chat(
-        [{ role: 'user', content: 'Test shared provider deadline' }],
-        [],
-        { requestTimeoutMs: 1200 }
-      ),
-      /HTTP 503/
-    );
-
-    assert.equal(firstProviderRequests, 1);
-    assert.equal(fallbackProviderRequests, 0);
-  } finally {
-    await Promise.all([first.close(), fallback.close()]);
-  }
+test('ModelClient rejects multiple configured providers instead of enabling failover', () => {
+  assert.throws(
+    () => new ModelClient(config([
+      provider('https://groq.example/v1'),
+      { ...provider('https://other.example/v1'), name: 'fallback' },
+    ])),
+    /exactly one configured model provider/
+  );
 });
 
 test('ModelClient rejects malformed non-streaming tool calls', async () => {
@@ -243,13 +278,7 @@ test('ModelClient rejects malformed non-streaming tool calls', async () => {
   });
 
   try {
-    const client = new ModelClient(config([{
-      name: 'mock-provider',
-      baseUrl: mock.url,
-      apiKey: 'test-secret',
-      model: 'test-model',
-    }]));
-
+    const client = new ModelClient(config([provider(mock.url)]));
     await assert.rejects(
       () => client.chat([{ role: 'user', content: 'Test malformed tool call' }]),
       /malformed function tool call/,
@@ -257,209 +286,5 @@ test('ModelClient rejects malformed non-streaming tool calls', async () => {
     assert.equal(requestCount, 1);
   } finally {
     await mock.close();
-  }
-});
-
-
-test('ModelClient retries OpenRouter then falls back to Groq', async () => {
-  const order = [];
-
-  const openrouter = await mockServer((req, res) => {
-    order.push('openrouter');
-    res.writeHead(503, { 'content-type': 'text/plain' });
-    res.end('temporary unavailable');
-  });
-
-  const groq = await mockServer((req, res) => {
-    order.push('groq');
-    res.writeHead(200, { 'content-type': 'application/json' });
-    res.end(JSON.stringify({
-      choices: [{
-        message: { role: 'assistant', content: 'Groq response' },
-        finish_reason: 'stop',
-      }],
-    }));
-  });
-
-  try {
-    const client = new ModelClient(config([
-      { name: 'openrouter', baseUrl: openrouter.url, apiKey: 'or-secret', model: 'or-model' },
-      { name: 'groq', baseUrl: groq.url, apiKey: 'groq-secret', model: 'groq-model' },
-    ], {
-      modelProviderCycles: 1,
-      modelRetryWaitsMs: [0, 0],
-    }));
-
-    const result = await client.chat(
-      [{ role: 'user', content: 'Test provider fallback' }],
-      [],
-      { requestTimeoutMs: 5000 },
-    );
-
-    assert.equal(result.provider, 'groq');
-    assert.deepEqual(order, ['openrouter', 'openrouter', 'groq']);
-  } finally {
-    await Promise.all([openrouter.close(), groq.close()]);
-  }
-});
-
-
-test('ModelClient immediately fails over on HTTP 429 and cools down the limited provider', async () => {
-  const order = [];
-  let openrouterRequests = 0;
-
-  const openrouter = await mockServer((req, res) => {
-    order.push('openrouter');
-    openrouterRequests++;
-    res.writeHead(429, {
-      'content-type': 'application/json',
-      'retry-after': '30',
-    });
-    res.end('upstream shared pool rate limited');
-  });
-
-  const groq = await mockServer((req, res) => {
-    order.push('groq');
-    res.writeHead(200, { 'content-type': 'application/json' });
-    res.end(JSON.stringify({
-      choices: [{
-        message: { role: 'assistant', content: 'Groq response' },
-        finish_reason: 'stop',
-      }],
-    }));
-  });
-
-  try {
-    const client = new ModelClient(config([
-      { name: 'openrouter', baseUrl: openrouter.url, apiKey: 'or-secret', model: 'or-model' },
-      { name: 'groq', baseUrl: groq.url, apiKey: 'groq-secret', model: 'groq-model' },
-    ], {
-      modelProviderCycles: 2,
-      modelProviderCycleWaitMs: 0,
-      modelRetryWaitsMs: [0, 0],
-    }));
-
-    const first = await client.chat(
-      [{ role: 'user', content: 'Test immediate rate-limit fallback' }],
-      [],
-      { requestTimeoutMs: 5000 },
-    );
-
-    assert.equal(first.provider, 'groq');
-    assert.deepEqual(order, ['openrouter', 'groq']);
-
-    const second = await client.chat(
-      [{ role: 'user', content: 'Test provider cooldown' }],
-      [],
-      { requestTimeoutMs: 5000 },
-    );
-
-    assert.equal(second.provider, 'groq');
-    assert.equal(openrouterRequests, 1);
-    assert.deepEqual(order, ['openrouter', 'groq', 'groq']);
-  } finally {
-    await Promise.all([openrouter.close(), groq.close()]);
-  }
-});
-
-test('ModelClient cycles back to the first provider', async () => {
-  const order = [];
-  let openrouterRequests = 0;
-
-  const openrouter = await mockServer((req, res) => {
-    order.push('openrouter');
-    openrouterRequests++;
-
-    if (openrouterRequests <= 2) {
-      res.writeHead(503, { 'content-type': 'text/plain' });
-      res.end('temporary unavailable');
-      return;
-    }
-
-    res.writeHead(200, { 'content-type': 'application/json' });
-    res.end(JSON.stringify({
-      choices: [{
-        message: { role: 'assistant', content: 'Recovered OpenRouter response' },
-        finish_reason: 'stop',
-      }],
-    }));
-  });
-
-  const groq = await mockServer((req, res) => {
-    order.push('groq');
-    res.writeHead(503, { 'content-type': 'text/plain' });
-    res.end('temporary unavailable');
-  });
-
-  try {
-    const client = new ModelClient(config([
-      { name: 'openrouter', baseUrl: openrouter.url, apiKey: 'or-secret', model: 'or-model' },
-      { name: 'groq', baseUrl: groq.url, apiKey: 'groq-secret', model: 'groq-model' },
-    ], {
-      modelProviderCycles: 2,
-      modelProviderCycleWaitMs: 0,
-      modelRetryWaitsMs: [0, 0],
-    }));
-
-    const result = await client.chat(
-      [{ role: 'user', content: 'Test provider recovery cycle' }],
-      [],
-      { requestTimeoutMs: 5000 },
-    );
-
-    assert.equal(result.provider, 'openrouter');
-    assert.deepEqual(order, [
-      'openrouter', 'openrouter',
-      'groq', 'groq',
-      'openrouter',
-    ]);
-  } finally {
-    await Promise.all([openrouter.close(), groq.close()]);
-  }
-});
-
-test('ModelClient stops after the configured provider-cycle limit', async () => {
-  const order = [];
-
-  const openrouter = await mockServer((req, res) => {
-    order.push('openrouter');
-    res.writeHead(503, { 'content-type': 'text/plain' });
-    res.end('temporary unavailable');
-  });
-
-  const groq = await mockServer((req, res) => {
-    order.push('groq');
-    res.writeHead(503, { 'content-type': 'text/plain' });
-    res.end('temporary unavailable');
-  });
-
-  try {
-    const client = new ModelClient(config([
-      { name: 'openrouter', baseUrl: openrouter.url, apiKey: 'or-secret', model: 'or-model' },
-      { name: 'groq', baseUrl: groq.url, apiKey: 'groq-secret', model: 'groq-model' },
-    ], {
-      modelProviderCycles: 2,
-      modelProviderCycleWaitMs: 0,
-      modelRetryWaitsMs: [0, 0],
-    }));
-
-    await assert.rejects(
-      () => client.chat(
-        [{ role: 'user', content: 'Test bounded provider cycles' }],
-        [],
-        { requestTimeoutMs: 5000 },
-      ),
-      /HTTP 503/,
-    );
-
-    assert.equal(order.length, 8);
-    assert.deepEqual(order, [
-      'openrouter', 'openrouter',
-      'groq', 'groq',
-      'openrouter', 'openrouter',
-      'groq', 'groq',
-    ]);
-  } finally {
-    await Promise.all([openrouter.close(), groq.close()]);
   }
 });

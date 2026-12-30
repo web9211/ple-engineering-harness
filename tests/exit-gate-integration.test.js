@@ -59,9 +59,9 @@ async function fixture(t, options = {}) {
   const baseline = await createBaseline(session);
   const outputPath = options.outputPath || 'report.txt';
 
-  const allowedEntries = options.allowed === false
+  const allowedEntries = options.allowedEntries || (options.allowed === false
     ? []
-    : [{ path: outputPath, action: 'create' }];
+    : [{ path: outputPath, action: 'create' }]);
 
   if (options.deliverable !== false) {
     await writeFile(
@@ -146,6 +146,22 @@ test('missing deliverable cannot receive verified sign-off', async (t) => {
   assert.equal(result.verified, false);
   assert.equal(result.hardClear, false);
   assert.match(result.finalMessage, /UNVERIFIED_WITH_ERRORS/);
+});
+
+test('missing optional deliverable does not become a hard failure', async (t) => {
+  const f = await fixture(t, {
+    allowedEntries: [
+      { path: 'report.txt', action: 'create' },
+      { path: 'reconciliation.json', action: 'create', optional: true },
+    ],
+  });
+  const result = await runExitGate(f.ctx);
+
+  assert.equal(result.hardClear, true);
+  assert.equal(result.verified, true);
+  assert.ok(result.reports[0].optionalNotes.some((note) =>
+    note.includes('reconciliation.json')));
+  assert.match(result.finalMessage, /Optional deliverable not produced: reconciliation\.json/);
 });
 
 test('unauthorized workspace creation is detected', async (t) => {

@@ -77,6 +77,22 @@ test('new deliverable filenames may be chosen when supported by their evidence',
   assert.equal(result.rejected.length, 1);
 });
 
+test('task plans preserve explicitly optional deliverables and default others to required', () => {
+  const evidence = 'The contractor shall deliver a final report and may optionally include a reconciliation log.';
+  const result = validatePlan({
+    deliverables: [
+      { path: 'final-report.txt', action: 'create', evidence },
+      { path: 'reconciliation-log.json', action: 'create', evidence, optional: true },
+    ],
+  }, evidence, [], { map: new Map() }, '/app');
+
+  assert.equal(result.approved.length, 2);
+  assert.deepEqual(
+    result.approved.map((item) => [item.path, item.optional]),
+    [['final-report.txt', false], ['reconciliation-log.json', true]],
+  );
+});
+
 test('baseline is held in memory and does not create or read a workspace backup file', async () => {
   let command = '';
   const session = {
@@ -253,4 +269,15 @@ test('task plan permits deletion when the exact path and delete intent are toget
 
   assert.equal(result.approved.length, 1);
   assert.equal(result.rejected.length, 0);
+});
+
+test('task plans normalize Markdown evidence and ignore filename extensions', () => {
+  const baseline = { map: new Map([['output/solution.py', { hash: hashA, size: 12, kind: 'file' }]]) };
+  const instruction = 'Expected output: **One self-contained Python script** at `output/solution.py` that builds the model with ifcopenshell. The final report must be saved as report.xlsx.';
+  const result = validatePlan({ deliverables: [
+    { path: 'output/solution.py', action: 'modify', evidence: 'One self-contained Python script at output/solution.py that builds the model with ifcopenshell.' },
+    { path: 'unrelated.xlsx', action: 'create', evidence: 'The final report must be saved as report.xlsx.' },
+  ] }, instruction, [], baseline, '/app');
+  assert.deepEqual(result.approved.map((item) => item.path), ['output/solution.py']);
+  assert.deepEqual(result.rejected.map((item) => item.path), ['unrelated.xlsx']);
 });

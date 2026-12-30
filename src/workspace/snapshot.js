@@ -144,15 +144,24 @@ export function normalizePlanPaths(plan, workdir) {
       item.path && ['create', 'modify', 'delete'].includes(item.action)
     );
 }
+function normalizeEvidenceText(value) {
+  return String(value ?? '')
+    .normalize('NFKC')
+    .replace(/[\u0060*_~]/g, '')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .toLowerCase();
+}
+
 function containsExactPath(text, path) {
   const escaped = path.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  const pattern = new RegExp('(^|[^a-z0-9._/-])' + escaped + '($|[^a-z0-9._/-])', 'i');
+  const pattern = new RegExp('(^|[^a-z0-9_/-])' + escaped + '($|[\\s,;:!?)}\\]`]|\\.(?![a-z0-9]))', 'i');
   return pattern.test(text);
 }
 
 function newFileNameMatchesEvidence(path, evidence) {
   const filename = path.split('/').pop() || '';
-  const stem = filename.replace(/\\.[^.]+$/, '').toLowerCase();
+  const stem = filename.replace(/\.[^.]+$/, '').toLowerCase();
   const nameTokens = stem.split(/[^a-z0-9]+/).filter((token) => token.length >= 3);
   const evidenceTokens = new Set(
     String(evidence || '').toLowerCase().split(/[^a-z0-9]+/).filter((token) => token.length >= 3)
@@ -172,14 +181,14 @@ function hasPathSpecificDeleteIntent(instruction, path) {
 export function validatePlan(plan, instruction, parsedFiles, baseline, workdir) {
   const normalized = normalizePlanPaths(plan, workdir);
   const sourceCorpus = [instruction, ...parsedFiles.map((item) => item.text || '')].join('\n');
-  const normalizedCorpus = sourceCorpus.replace(/\s+/g, ' ').toLowerCase();
+  const normalizedCorpus = normalizeEvidenceText(sourceCorpus);
   const approved = [];
   const rejected = [];
 
   for (const item of normalized) {
-    const quote = String(item.evidence || '').replace(/\s+/g, ' ').trim();
+    const quote = normalizeEvidenceText(item.evidence);
     const evidenceFound = quote.length >= 12 && normalizedCorpus.includes(quote.toLowerCase());
-    const pathWasNamed = containsExactPath(normalizedCorpus, item.path);
+    const pathWasNamed = containsExactPath(sourceCorpus, item.path);
     const existingMeta = baseline.map.get(item.path);
     const existed = Boolean(existingMeta);
 
@@ -189,15 +198,24 @@ export function validatePlan(plan, instruction, parsedFiles, baseline, workdir) 
         ? existed && existingMeta?.kind !== 'symlink' && pathWasNamed
         : existed && pathWasNamed && hasPathSpecificDeleteIntent(instruction, item.path);
 
-    if (evidenceFound && actionAllowed) {
-      approved.push({ path: item.path, action: item.action, evidence: quote.slice(0, 500) });
+    const optionalValid = item.optional === undefined || typeof item.optional === 'boolean';
+
+    if (evidenceFound && actionAllowed && optionalValid) {
+      approved.push({
+        path: item.path,
+        action: item.action,
+        evidence: quote.slice(0, 500),
+        optional: item.optional === true,
+      });
     } else {
       rejected.push({
         path: item.path,
         action: item.action,
         reason: !evidenceFound
           ? 'Evidence quote not found in task prompt or extracted project files.'
-          : 'Action is not explicitly authorized for this path.',
+          : !optionalValid
+            ? 'Optional flag must be a boolean when supplied.'
+            : 'Action is not explicitly authorized for this path.',
       });
     }
   }

@@ -8,7 +8,15 @@ const PLAN_TOOL_SCHEMA = {
     summary: { type: 'string' },
     deliverables: { type: 'array', items: {
       type: 'object', additionalProperties: false,
-      properties: { path: { type: 'string' }, action: { type: 'string', enum: ['create', 'modify', 'delete'] }, evidence: { type: 'string' } },
+      properties: {
+        path: { type: 'string' },
+        action: { type: 'string', enum: ['create', 'modify', 'delete'] },
+        evidence: { type: 'string' },
+        optional: {
+          type: 'boolean',
+          description: 'True only when the task explicitly labels this deliverable optional; omitted means required.',
+        },
+      },
       required: ['path', 'action', 'evidence'],
     } },
     source_of_truth: { type: 'array', items: { type: 'string' } },

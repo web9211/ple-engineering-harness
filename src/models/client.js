@@ -28,14 +28,9 @@ function configureProxy() {
 
   const { httpProxy, httpsProxy, hasProxy } = resolveProxyOptions();
 
-  // Fail closed: never send model requests using an unconfigured dispatcher.
   setGlobalDispatcher(
     hasProxy
-      ? new EnvHttpProxyAgent({
-          ...dispatcherOptions,
-          httpProxy,
-          httpsProxy,
-        })
+      ? new EnvHttpProxyAgent({ ...dispatcherOptions, httpProxy, httpsProxy })
       : new Agent(dispatcherOptions)
   );
 
@@ -48,29 +43,87 @@ function sleep(ms, signal) {
     const timer = setTimeout(done, ms);
     function done() { cleanup(); resolve(); }
     function aborted() { cleanup(); reject(signal.reason || new Error('Task cancelled')); }
-    function cleanup() { clearTimeout(timer); signal?.removeEventListener('abort', aborted); }
+    function cleanup() {
+      clearTimeout(timer);
+      signal?.removeEventListener('abort', aborted);
+    }
     signal?.addEventListener('abort', aborted, { once: true });
   });
 }
+
 const RETRYABLE_STATUS = new Set([408, 409, 425, 429, 500, 502, 503, 504]);
 const RETRY_WAITS_MS = [5000, 15000, 30000, 60000];
 
-class ModelHttpError extends Error {
-  constructor(message, status, retryAfterMs = 0) {
-    super(message);
-    this.status = status;
-    this.retryAfterMs = retryAfterMs;
+function parseDurationMs(value) {
+  if (value == null || value === '') return 0;
+  const raw = String(value).trim();
+  const numeric = Number(raw);
+  if (Number.isFinite(numeric)) return Math.max(0, numeric * 1000);
+
+  const pattern = /(\d+(?:\.\d+)?)\s*(ms|s|m|h|d)/gi;
+  let total = 0;
+  let consumed = '';
+  let match;
+  while ((match = pattern.exec(raw)) !== null) {
+    const amount = Number(match[1]);
+    const unit = match[2].toLowerCase();
+    const multiplier = unit === 'ms' ? 1
+      : unit === 's' ? 1000
+      : unit === 'm' ? 60_000
+      : unit === 'h' ? 3_600_000
+      : 86_400_000;
+    total += amount * multiplier;
+    consumed += match[0];
   }
+
+  return consumed.replace(/\s/g, '').length === raw.replace(/\s/g, '').length
+    ? Math.max(0, total)
+    : 0;
 }
 
 function parseRetryAfter(value) {
   if (!value) return 0;
-  const asSeconds = Number(value);
-  if (Number.isFinite(asSeconds)) return Math.max(0, asSeconds * 1000);
+  const duration = parseDurationMs(value);
+  if (duration > 0) return duration;
   const date = Date.parse(value);
   return Number.isFinite(date) ? Math.max(0, date - Date.now()) : 0;
 }
 
+function numericHeader(headers, name) {
+  const raw = headers.get(name);
+  if (raw == null || raw.trim() === '') return null;
+  const value = Number(raw);
+  return Number.isFinite(value) ? value : null;
+}
+
+function readRateLimitMetadata(headers, responseBody) {
+  const remainingRequests = numericHeader(headers, 'x-ratelimit-remaining-requests');
+  const remainingTokens = numericHeader(headers, 'x-ratelimit-remaining-tokens');
+  const bodySignalsDailyLimit =
+    /\b(daily|per day|requests per day|rpd|tokens per day|tpd)\b/i.test(responseBody) &&
+    /\b(limit|quota|exceed(?:ed)?|exhaust(?:ed)?|reached)\b/i.test(responseBody);
+
+  return {
+    retryAfterMs: parseRetryAfter(headers.get('retry-after')),
+    remainingRequests,
+    remainingTokens,
+    resetTokensMs: parseDurationMs(headers.get('x-ratelimit-reset-tokens')),
+    dailyQuotaExhausted: remainingRequests === 0 || bodySignalsDailyLimit,
+  };
+}
+
+class ModelHttpError extends Error {
+  constructor(message, status, metadata = {}) {
+    super(message);
+    this.name = metadata.dailyQuotaExhausted ? 'DailyQuotaExceededError' : 'ModelHttpError';
+    this.status = status;
+    this.retryAfterMs = metadata.retryAfterMs || 0;
+    this.remainingRequests = metadata.remainingRequests;
+    this.remainingTokens = metadata.remainingTokens;
+    this.resetTokensMs = metadata.resetTokensMs || 0;
+    if (metadata.dailyQuotaExhausted) this.code = 'DAILY_QUOTA_EXHAUSTED';
+  }
+}
 
 function trimOldToolOutputs(messages) {
   let changed = false;
@@ -99,11 +152,14 @@ export class ModelClient {
   constructor(config) {
     this.config = config;
     configureProxy();
-    this.providers = config.providers || [];
-    this.providerCooldowns = new Map();
+    this.providers = Array.isArray(config.providers) ? config.providers : [];
+
+    if (this.providers.length > 1) {
+      throw new Error('Single-provider mode requires exactly one configured model provider; provider fallback is disabled.');
+    }
   }
 
-  get configured() { return this.providers.length > 0; }
+  get configured() { return this.providers.length === 1; }
   get providerNames() { return this.providers.map((item) => item.name); }
 
   async #oneCall(provider, messages, tools, extra = {}, externalSignal = undefined, requestTimeoutMs = undefined) {
@@ -143,16 +199,30 @@ export class ModelClient {
     const abortFromExternal = () => controller.abort(externalSignal.reason || new Error('Task cancelled'));
     if (externalSignal?.aborted) abortFromExternal();
     else externalSignal?.addEventListener('abort', abortFromExternal, { once: true });
+
     try {
       const response = await undiciFetch(endpoint, {
-        method: 'POST', headers, body: JSON.stringify(body), signal: controller.signal,
+        method: 'POST',
+        headers,
+        body: JSON.stringify(body),
+        signal: controller.signal,
       });
+
       if (!response.ok) {
-        const text = (await response.text()).slice(0, 4000);
-        throw new ModelHttpError(`Provider ${provider.name} returned HTTP ${response.status}: ${text}`, response.status, parseRetryAfter(response.headers.get('retry-after')));
+        const responseBody = (await response.text()).slice(0, 4000);
+        const metadata = response.status === 429
+          ? readRateLimitMetadata(response.headers, responseBody)
+          : { retryAfterMs: parseRetryAfter(response.headers.get('retry-after')) };
+        throw new ModelHttpError(
+          `Provider ${provider.name} returned HTTP ${response.status}: ${responseBody}`,
+          response.status,
+          metadata
+        );
       }
+
       const contentType = response.headers.get('content-type') || '';
       if (contentType.includes('text/event-stream')) return await parseStream(response);
+
       const json = await response.json();
       const choice = json.choices?.[0];
       if (choice?.message && Object.hasOwn(choice.message, 'tool_calls')) {
@@ -161,7 +231,9 @@ export class ModelClient {
       if (!choice?.message || (!choice.finish_reason && !choice.message.tool_calls?.length && !String(choice.message.content || '').trim())) {
         throw new Error('OpenAI-compatible response is incomplete or missing choices[0].message');
       }
-      if (choice.finish_reason === 'length') throw new Error('Model response hit the output token limit; partial output was discarded');
+      if (choice.finish_reason === 'length') {
+        throw new Error('Model response hit the output token limit; partial output was discarded');
+      }
       return { message: choice.message, usage: json.usage || {}, finishReason: choice.finish_reason };
     } finally {
       clearTimeout(timeout);
@@ -171,8 +243,10 @@ export class ModelClient {
 
   async chat(messages, tools, extra = {}, externalSignal = undefined) {
     if (!this.configured) {
-      throw new Error('No model provider configured. For local use set OPENROUTER_API_KEY or GROQ_API_KEY; the official evaluator injects MODEL_BASE_URL and MODEL_API_KEY.');
+      throw new Error('No model provider configured. Set MODEL_BASE_URL and MODEL_API_KEY for the selected OpenAI-compatible provider.');
     }
+
+    const provider = this.providers[0];
     const { requestTimeoutMs, ...requestExtra } = extra || {};
     const requestedBudget = Number(requestTimeoutMs);
     const configuredBudget = Number(this.config.modelTimeoutMs);
@@ -184,140 +258,103 @@ export class ModelClient {
       Number.isFinite(requestedBudget) && requestedBudget > 0
         ? requestedBudget
         : effectiveConfiguredBudget;
-    const timeoutBudgetMs = Math.max(
-      1,
-      Math.min(effectiveConfiguredBudget, effectiveRequestedBudget)
-    );
+    const timeoutBudgetMs = Math.max(1, Math.min(effectiveConfiguredBudget, effectiveRequestedBudget));
     const deadline = Date.now() + timeoutBudgetMs;
 
     let lastError;
     let contextTrimAttempted = false;
-
-    const maxCycles = Math.max(1, Number(this.config.modelProviderCycles) || 1);
-    const cycleWaitMs = Math.max(0, Number(this.config.modelProviderCycleWaitMs) || 0);
-    const retryWaits = Array.isArray(this.config.modelRetryWaitsMs)
-      && this.config.modelRetryWaitsMs.length
-      ? this.config.modelRetryWaitsMs.map((value) =>
-          Math.max(0, Number(value) || 0))
+    const retryWaits = Array.isArray(this.config.modelRetryWaitsMs) && this.config.modelRetryWaitsMs.length
+      ? this.config.modelRetryWaitsMs.map((value) => Math.max(0, Number(value) || 0))
       : RETRY_WAITS_MS;
 
-    for (let cycle = 0; cycle < maxCycles; cycle++) {
-      for (let providerIndex = 0; providerIndex < this.providers.length; providerIndex++) {
-        const provider = this.providers[providerIndex];
-        const cooldownUntil = this.providerCooldowns.get(provider.name) || 0;
+    for (let attempt = 0; attempt < retryWaits.length; attempt++) {
+      const remainingMs = deadline - Date.now();
+      if (remainingMs < 1000) {
+        lastError ||= new Error('Model request deadline exhausted before another attempt');
+        break;
+      }
 
-        if (cooldownUntil > Date.now()) {
-          log.warn('Skipping model provider during rate-limit cooldown', {
+      try {
+        const result = await this.#oneCall(
+          provider,
+          messages,
+          tools,
+          requestExtra,
+          externalSignal,
+          remainingMs
+        );
+        result.provider = provider.name;
+        result.model = provider.model;
+        return result;
+      } catch (error) {
+        lastError = error;
+        if (externalSignal?.aborted) throw error;
+
+        if (error?.code === 'DAILY_QUOTA_EXHAUSTED') {
+          log.error('Groq daily request quota exhausted; stopping model retries', {
             provider: provider.name,
-            cooldown_remaining_ms: cooldownUntil - Date.now(),
+            remaining_requests: error.remainingRequests,
+            http_status: error.status,
           });
+          throw error;
+        }
+
+        if (!contextTrimAttempted && isContextWindowError(error) && trimOldToolOutputs(messages)) {
+          contextTrimAttempted = true;
+          log.warn('Model context limit reached; trimmed older tool outputs and will retry', {
+            provider: provider.name,
+          });
+          attempt = -1;
           continue;
         }
 
-        for (let attempt = 0; attempt < retryWaits.length; attempt++) {
-          const remainingMs = deadline - Date.now();
+        const retryable = error instanceof ModelHttpError
+          ? RETRYABLE_STATUS.has(error.status)
+          : !/401|403|invalid_request|unsupported.*tool/i.test(error.message || '');
 
-          if (remainingMs < 1000) {
-            lastError ||= new Error('Model request deadline exhausted before another attempt');
-            break;
-          }
+        if (!retryable || attempt >= retryWaits.length - 1) break;
 
-          try {
-            const result = await this.#oneCall(
-              provider,
-              messages,
-              tools,
-              requestExtra,
-              externalSignal,
-              remainingMs
-            );
-            result.provider = provider.name;
-            result.model = provider.model;
-            return result;
-          } catch (error) {
-            lastError = error;
-            if (externalSignal?.aborted) throw error;
+        const backoffMs = retryWaits[attempt];
+        const waitMs = Math.max(
+          0,
+          error.retryAfterMs || (error.remainingTokens === 0 ? error.resetTokensMs : 0) || backoffMs
+        );
+        const timeRemaining = deadline - Date.now();
 
-            if (error instanceof ModelHttpError && error.status === 429) {
-              const cooldownMs = error.retryAfterMs || retryWaits[attempt] || 5000;
-              this.providerCooldowns.set(provider.name, Date.now() + cooldownMs);
-              log.warn('Model provider rate-limited; switching provider and applying cooldown', {
-                provider: provider.name,
-                cooldown_ms: cooldownMs,
-              });
-              break;
-            }
-
-            if (!contextTrimAttempted && isContextWindowError(error) && trimOldToolOutputs(messages)) {
-              contextTrimAttempted = true;
-              log.warn('Model context limit reached; trimmed older tool outputs and will retry', {
-                provider: provider.name,
-              });
-              attempt = -1;
-              continue;
-            }
-
-            const retryable = error instanceof ModelHttpError
-              ? RETRYABLE_STATUS.has(error.status)
-              : !/401|403|invalid_request|unsupported.*tool/i.test(error.message);
-
-            if (!retryable) break;
-
-            if (attempt < retryWaits.length - 1) {
-              const wait = Math.min(120000, error.retryAfterMs || retryWaits[attempt]);
-              const timeRemaining = deadline - Date.now();
-
-              if (timeRemaining <= wait + 1000) {
-                log.warn('Skipping model retry because its delay exceeds the remaining task budget', {
-                  provider: provider.name,
-                  remaining_ms: Math.max(0, timeRemaining),
-                  wait_ms: wait,
-                });
-                break;
-              }
-
-              log.warn('Retrying transient model failure; partial output discarded', {
-                provider: provider.name,
-                attempt: attempt + 1,
-                wait_ms: wait,
-                error_type: error?.name || 'Error',
-                error_message: safeErrorMessage(error),
-                http_status: Number.isInteger(error?.status) ? error.status : undefined,
-                error_code: typeof error?.code === 'string' ? error.code.slice(0, 80) : undefined,
-              });
-
-              await sleep(wait, externalSignal);
-            }
-          }
+        if (timeRemaining <= waitMs + 1000) {
+          log.warn('Skipping model retry because its delay exceeds the remaining task budget', {
+            provider: provider.name,
+            remaining_ms: Math.max(0, timeRemaining),
+            wait_ms: waitMs,
+          });
+          break;
         }
 
-        if (deadline - Date.now() < 1000) break;
-
-        if (providerIndex + 1 < this.providers.length) {
-          log.warn('Model provider exhausted; trying configured fallback', {
+        if (error.status === 429) {
+          log.warn('Groq rate-limited; retrying the same provider after its reset delay', {
             provider: provider.name,
-            next_provider: this.providers[providerIndex + 1].name,
-            cycle: cycle + 1,
+            attempt: attempt + 1,
+            wait_ms: waitMs,
+            remaining_requests: error.remainingRequests ?? undefined,
+            remaining_tokens: error.remainingTokens ?? undefined,
+            error_message: safeErrorMessage(error),
+          });
+        } else {
+          log.warn('Retrying transient model failure; partial output discarded', {
+            provider: provider.name,
+            attempt: attempt + 1,
+            wait_ms: waitMs,
+            error_type: error?.name || 'Error',
+            error_message: safeErrorMessage(error),
+            http_status: Number.isInteger(error?.status) ? error.status : undefined,
+            error_code: typeof error?.code === 'string' ? error.code.slice(0, 80) : undefined,
           });
         }
-      }
 
-      if (deadline - Date.now() < 1000 || cycle + 1 >= maxCycles) break;
-
-      if (cycleWaitMs > 0) {
-        const remainingMs = deadline - Date.now();
-        if (remainingMs <= cycleWaitMs + 1000) break;
-
-        log.warn('Model provider cycle exhausted; restarting provider chain', {
-          next_provider: this.providers[0]?.name,
-          next_cycle: cycle + 2,
-          wait_ms: cycleWaitMs,
-        });
-
-        await sleep(cycleWaitMs, externalSignal);
+        await sleep(waitMs, externalSignal);
       }
     }
 
-    throw lastError || new Error('All configured model providers failed');
+    throw lastError || new Error('The configured model provider failed');
   }
 }

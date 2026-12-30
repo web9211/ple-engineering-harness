@@ -4,6 +4,13 @@ import { validatePlan } from '../workspace/snapshot.js';
 import { extractFileContent } from '../parsers/index.js';
 import { log } from '../utils/log.js';
 
+function safeToolErrorDetail(error) {
+  return String(error?.message || error || 'Unknown tool error')
+    .replace(/\b(?:sk-or-v1-|gsk_|sk-)[A-Za-z0-9_-]{12,}\b/gi, '[REDACTED]')
+    .replace(/(authorization\s*:\s*bearer\s+)[^\s]+/gi, '$1[REDACTED]')
+    .slice(0, 600);
+}
+
 function isSessionInterrupted(session) {
   return session.closed || session.cancelled || session.doneSent ||
     session.abortController.signal.aborted;
@@ -62,7 +69,11 @@ export class AgentLoop {
     this.allowedEntries = [...existing.values()];
     this.planAccepted = this.allowedEntries.length > 0;
     this.planSummary = String(plan.summary || this.planSummary).slice(0, 2000);
-    log.info('Task plan processed', { approved: validation.approved.length, rejected: validation.rejected.length });
+    log.info('Task plan processed', {
+      approved: validation.approved.length,
+      rejected: validation.rejected.length,
+      rejected_items: validation.rejected.slice(0, 10).map(({ path, action, reason }) => ({ path, action, reason })),
+    });
     return { ok: this.planAccepted, approved: validation.approved, rejected: validation.rejected, active_allowed_count: this.allowedEntries.length };
   };
 
@@ -136,7 +147,7 @@ export class AgentLoop {
               mcpBridge: this.mcpBridge,
               allowedEntries: this.allowedEntries,
               registerPlan: this.registerPlan,
-              runGuard: this.runGuard,
+              runGuard: this.runGuard.bind(this),
               parseFile: this.parseFile.bind(this),
               setPhysicsPlan: this.setPhysicsPlan,
             });
@@ -153,14 +164,25 @@ export class AgentLoop {
           ) {
             throw error;
           }
-          result = { ok: false, error: error.message };
-          log.warn('Agent tool call failed', { tool: name, error_type: error?.name || 'Error' });
+          const detail = safeToolErrorDetail(error);
+          result = { ok: false, error: detail };
+          log.warn('Agent tool call failed', {
+            tool: name,
+            error_type: error?.name || 'Error',
+            error_message: detail,
+          });
         }
       }
       if (isSessionInterrupted(this.session)) {
         throw this.session.abortController.signal.reason || new Error('Session interrupted');
       }
-      this.session.log(`tool ${name}: ${result?.error || result?.ok === false ? 'failed' : 'completed'}`);
+      const failed = Boolean(result?.error || result?.ok === false ||
+        (name === 'exec' && Number.isInteger(result?.exit_code) && result.exit_code !== 0));
+      const detail = result?.error
+        ? String(result.error).slice(0, 300)
+        : (name === 'exec' && failed ? 'exit_code=' + result.exit_code : '');
+      this.session.log('tool ' + name + ': ' + (failed ? 'failed' : 'completed') +
+        (detail ? ' (' + detail + ')' : ''));
       this.messages.push(toolResultMessage(call.id, result));
     }
   }

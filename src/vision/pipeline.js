@@ -12,6 +12,116 @@ const MAX_SOURCE_BYTES = 10 * 1024 * 1024;
 const MAX_ENCODED_BYTES = 5 * 1024 * 1024;
 const IMAGES_PER_REQUEST = 3;
 
+const RETRYABLE_HTTP_STATUSES = new Set([408, 409, 425, 429, 500, 502, 503, 504]);
+const MAX_BATCH_RETRIES = 1;
+const MAX_RETRY_AFTER_MS = 60_000;
+const DEFAULT_RETRY_DELAY_MS = 1_000;
+const MIN_RETRY_HEADROOM_MS = 5_000;
+const MIN_RETRY_TIMEOUT_MS = 3_000;
+
+function parseRetryAfter(value) {
+  if (value == null || String(value).trim() === '') return null;
+  const seconds = Number(value);
+  if (Number.isFinite(seconds)) return Math.max(0, seconds * 1000);
+  const date = Date.parse(value);
+  return Number.isFinite(date) ? Math.max(0, date - Date.now()) : null;
+}
+
+class VisionHttpError extends Error {
+  constructor(status, retryAfterMs, detail) {
+    super('Vision provider HTTP ' + status + ': ' + detail);
+    this.name = 'VisionHttpError';
+    this.status = status;
+    this.retryAfterMs = retryAfterMs;
+  }
+}
+
+function sleep(ms, signal) {
+  if (ms <= 0) return Promise.resolve();
+
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(signal.reason || new Error('Vision retry cancelled'));
+      return;
+    }
+
+    const timer = setTimeout(done, ms);
+
+    function cleanup() {
+      clearTimeout(timer);
+      signal?.removeEventListener('abort', aborted);
+    }
+
+    function done() {
+      cleanup();
+      resolve();
+    }
+
+    function aborted() {
+      cleanup();
+      reject(signal.reason || new Error('Vision retry cancelled'));
+    }
+
+    signal?.addEventListener('abort', aborted, { once: true });
+  });
+}
+
+async function analyzeBatchWithRetry(session, provider, images, timeoutMs) {
+  let retries = 0;
+  let requestTimeoutMs = timeoutMs;
+
+  while (true) {
+    try {
+      return await analyzeBatch(session, provider, images, requestTimeoutMs);
+    } catch (error) {
+      if (
+        retries >= MAX_BATCH_RETRIES ||
+        !RETRYABLE_HTTP_STATUSES.has(error?.status)
+      ) {
+        throw error;
+      }
+
+      const delayMs = error.retryAfterMs ?? DEFAULT_RETRY_DELAY_MS;
+      if (!Number.isFinite(delayMs) || delayMs > MAX_RETRY_AFTER_MS) {
+        throw error;
+      }
+
+      let retryTimeoutMs = timeoutMs;
+      const remainingSec = typeof session.remainingTimeSec === 'function'
+        ? session.remainingTimeSec()
+        : null;
+
+      if (Number.isFinite(remainingSec)) {
+        const availableMs = remainingSec * 1000
+          - delayMs
+          - MIN_RETRY_HEADROOM_MS;
+
+        if (availableMs < MIN_RETRY_TIMEOUT_MS) {
+          log.warn('Vision batch retry skipped; insufficient task time', {
+            status: error.status,
+            remaining_sec: remainingSec,
+            retry_delay_ms: delayMs,
+          });
+          throw error;
+        }
+
+        retryTimeoutMs = Math.min(timeoutMs, availableMs);
+      }
+
+      log.warn('Retrying transient vision batch failure', {
+        status: error.status,
+        retry_number: retries + 1,
+        retry_delay_ms: delayMs,
+        image_paths: images.map((image) => image.path),
+      });
+
+      await sleep(delayMs, session.abortController?.signal);
+      retries++;
+      requestTimeoutMs = retryTimeoutMs;
+    }
+  }
+}
+
 function failureContext(message) {
   return [
     'VISION PIPELINE WARNING:',
@@ -142,7 +252,11 @@ async function analyzeBatch(session, provider, images, timeoutMs) {
 
   if (!response.ok) {
     const detail = (await response.text()).slice(0, 1200);
-    throw new Error('Groq vision HTTP ' + response.status + ': ' + detail);
+    throw new VisionHttpError(
+      response.status,
+      parseRetryAfter(response.headers.get('retry-after')),
+      detail,
+    );
   }
 
   const payload = await response.json();
@@ -196,6 +310,7 @@ export async function runVisionPipeline(session, discovery, config) {
   const prepared = [];
   let rawBytes = 0;
   let skipped = 0;
+  const skippedPaths = [];
 
   for (const file of candidates) {
     if (session.cancelled) {
@@ -205,6 +320,7 @@ export async function runVisionPipeline(session, discovery, config) {
     if (prepared.length >= MAX_IMAGES || file.size > MAX_SOURCE_BYTES ||
         rawBytes + file.size > MAX_RAW_BYTES) {
       skipped++;
+      skippedPaths.push(file.path);
       continue;
     }
 
@@ -217,6 +333,7 @@ export async function runVisionPipeline(session, discovery, config) {
       rawBytes += buffer.length;
     } catch (error) {
       skipped++;
+      skippedPaths.push(file.path);
       log.warn('Vision image preparation skipped', {
         path: file.path,
         error_type: error?.name || 'Error',
@@ -229,7 +346,10 @@ export async function runVisionPipeline(session, discovery, config) {
       status: 'no-usable-images',
       imagesAnalyzed: 0,
       imagesSkipped: skipped,
-      context: failureContext('Image files were found, but none could be prepared for vision analysis.'),
+      context: failureContext(
+        'Image files were found, but none could be prepared for vision analysis. ' +
+        'Files not processed: ' + skippedPaths.join(', '),
+      ),
     };
   }
 
@@ -245,7 +365,7 @@ export async function runVisionPipeline(session, discovery, config) {
     const batch = prepared.slice(index, index + IMAGES_PER_REQUEST);
 
     try {
-      const drawings = await analyzeBatch(
+      const drawings = await analyzeBatchWithRetry(
         session,
         provider,
         batch,
@@ -257,19 +377,24 @@ export async function runVisionPipeline(session, discovery, config) {
       if (session.cancelled || session.abortController.signal.aborted) {
         throw error;
       }
+
       failed = true;
-      log.warn('Vision batch failed', {
+      log.warn('Vision batch failed; continuing with later batches', {
         batch_number: Math.floor(index / IMAGES_PER_REQUEST) + 1,
+        image_paths: batch.map((image) => image.path),
         error_type: error?.name || 'Error',
         message: String(error?.message || error).slice(0, 500),
       });
-      break;
     }
   }
 
   const observationPaths = new Set(observations.map((item) => item.source_file));
   const analyzed = completedPaths.size;
-  const unprocessed = prepared.length - analyzed;
+  const unprocessedPaths = prepared
+    .filter((image) => !completedPaths.has(image.path))
+    .map((image) => image.path);
+  const notProcessedPaths = [...skippedPaths, ...unprocessedPaths];
+  const unprocessed = unprocessedPaths.length;
   const missingObservations = analyzed - observationPaths.size;
 
   const context = [
@@ -279,6 +404,9 @@ export async function runVisionPipeline(session, discovery, config) {
     'Do not use a visual observation as permission to modify source files.',
     JSON.stringify(observations, null, 2),
     ...(failed ? [failureContext('At least one vision request failed. Some images may have no observations.')] : []),
+    ...(notProcessedPaths.length
+      ? ['Images not successfully processed: ' + notProcessedPaths.join(', ')]
+      : []),
     ...(skipped || unprocessed || missingObservations
       ? ['Vision coverage incomplete: ' + skipped + ' images skipped during preparation; ' +
          unprocessed + ' prepared images not successfully processed; ' +

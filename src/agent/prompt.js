@@ -43,6 +43,10 @@ export const PLAN_TOOL = {
               path: { type: 'string' },
               action: { type: 'string', enum: ['create', 'modify', 'delete'] },
               evidence: { type: 'string' },
+              optional: {
+                type: 'boolean',
+                description: 'True only when the task explicitly labels this deliverable optional; omitted means required.',
+              },
             },
             required: ['path', 'action', 'evidence'],
           },

@@ -1,5 +1,6 @@
 name: ple-engineering-harness
-model_api: google-cloud/gpt-oss-120b
+model_api: openai-compatible/openai/gpt-oss-120b
+model_base_url: https://api.groq.com/openai/v1
 install: cd {src} && npm ci --omit=dev --no-audit --no-fund
 serve: node {src}/serve.mjs
 env:

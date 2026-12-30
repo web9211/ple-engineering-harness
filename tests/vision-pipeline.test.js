@@ -70,6 +70,27 @@ function jsonResponse(res, payload, status = 200) {
   res.end(JSON.stringify(payload));
 }
 
+function sourcePaths(body) {
+  return body.messages[0].content
+    .filter((part) => part.type === 'text' && part.text.startsWith('SOURCE FILE: '))
+    .map((part) => part.text.slice('SOURCE FILE: '.length));
+}
+
+function successfulVisionResponse(res, paths) {
+  jsonResponse(res, {
+    choices: [{
+      message: {
+        content: JSON.stringify({
+          drawings: paths.map((source_file) => ({
+            source_file,
+            title: 'Analyzed ' + source_file,
+          })),
+        }),
+      },
+    }],
+  });
+}
+
 test('vision pipeline preprocesses images and accepts only matching source paths', async (t) => {
   const png = await imageBuffer();
   let requestCount = 0;
@@ -172,6 +193,122 @@ test('vision pipeline handles provider HTTP errors without aborting the task', a
   assert.equal(result.status, 'partial-failure');
   assert.equal(result.imagesAnalyzed, 0);
   assert.equal(result.imagesSkipped, 1);
+});
+
+
+test('vision pipeline retries a transient 429 and then processes later batches', async (t) => {
+  const png = await imageBuffer();
+  const names = ['a.png', 'b.png', 'c.png', 'd.png'];
+  const files = new Map(names.map((name) => [name, png]));
+  const batches = [];
+  let requestCount = 0;
+
+  const baseUrl = await fixture(t, (req, res, body) => {
+    requestCount++;
+    const paths = sourcePaths(body);
+    batches.push(paths);
+
+    if (requestCount === 1) {
+      res.writeHead(429, {
+        'content-type': 'application/json',
+        'retry-after': '0',
+      });
+      res.end(JSON.stringify({ error: { message: 'rate limited' } }));
+      return;
+    }
+
+    successfulVisionResponse(res, paths);
+  });
+
+  const result = await runVisionPipeline(
+    makeSession(files),
+    makeDiscovery(names.map((name) => [name, png.length])),
+    makeConfig(baseUrl),
+  );
+
+  assert.equal(requestCount, 3);
+  assert.deepEqual(batches, [
+    ['a.png', 'b.png', 'c.png'],
+    ['a.png', 'b.png', 'c.png'],
+    ['d.png'],
+  ]);
+  assert.equal(result.status, 'success');
+  assert.equal(result.imagesAnalyzed, 4);
+  assert.equal(result.imagesSkipped, 0);
+});
+
+test('vision pipeline continues to later batches after a retry also fails', async (t) => {
+  const png = await imageBuffer();
+  const names = ['a.png', 'b.png', 'c.png', 'd.png'];
+  const files = new Map(names.map((name) => [name, png]));
+  const batches = [];
+  let requestCount = 0;
+
+  const baseUrl = await fixture(t, (_req, res, body) => {
+    requestCount++;
+    const paths = sourcePaths(body);
+    batches.push(paths);
+
+    if (requestCount <= 2) {
+      res.writeHead(503, {
+        'content-type': 'application/json',
+        'retry-after': '0',
+      });
+      res.end(JSON.stringify({ error: { message: 'temporary failure' } }));
+      return;
+    }
+
+    successfulVisionResponse(res, paths);
+  });
+
+  const result = await runVisionPipeline(
+    makeSession(files),
+    makeDiscovery(names.map((name) => [name, png.length])),
+    makeConfig(baseUrl),
+  );
+
+  assert.equal(requestCount, 3);
+  assert.deepEqual(batches, [
+    ['a.png', 'b.png', 'c.png'],
+    ['a.png', 'b.png', 'c.png'],
+    ['d.png'],
+  ]);
+  assert.equal(result.status, 'partial-failure');
+  assert.equal(result.imagesAnalyzed, 1);
+  assert.equal(result.imagesSkipped, 3);
+  assert.match(
+    result.context,
+    /Images not successfully processed: a\.png, b\.png, c\.png/,
+  );
+  assert.match(result.context, /Analyzed d\.png/);
+});
+
+test('vision pipeline does not retry when the remaining task time is insufficient', async (t) => {
+  const png = await imageBuffer();
+  let requestCount = 0;
+
+  const baseUrl = await fixture(t, (_req, res) => {
+    requestCount++;
+    res.writeHead(429, {
+      'content-type': 'application/json',
+      'retry-after': '2',
+    });
+    res.end(JSON.stringify({ error: { message: 'rate limited' } }));
+  });
+
+  const session = makeSession(new Map([['drawing.png', png]]));
+  session.remainingTimeSec = () => 4;
+
+  const result = await runVisionPipeline(
+    session,
+    makeDiscovery([['drawing.png', png.length]]),
+    makeConfig(baseUrl),
+  );
+
+  assert.equal(requestCount, 1);
+  assert.equal(result.status, 'partial-failure');
+  assert.equal(result.imagesSkipped, 1);
+  assert.match(result.context, /drawing\.png/);
 });
 
 test('vision pipeline skips symlinks and oversized source images', async (t) => {

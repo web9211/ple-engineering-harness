@@ -40,7 +40,9 @@ function collectWorkbookIssues(structured, path) {
 }
 
 function authorizedList(allowedEntries) {
-  return (allowedEntries || []).map((item) => `${item.action}: ${item.path}`);
+  return (allowedEntries || []).map((item) =>
+    `${item.optional === true ? 'optional' : 'required'} ${item.action}: ${item.path}`
+  );
 }
 
 async function readOutputs(session, allowedEntries, config, ocrBudget) {
@@ -66,12 +68,21 @@ async function runPass1(ctx) {
   const allowed = new Map(ctx.allowedEntries.map((entry) => [entry.path, entry.action]));
   // enforceWorkspaceGuard already compares every create/modify/delete against the allowlist.
   const outputs = await readOutputs(ctx.session, ctx.allowedEntries, ctx.config, ctx.discovery.ocrBudget);
+  const optionalNotes = [];
   for (const output of outputs) {
-    if (output.missing) issues.push(`Required deliverable is missing: ${output.path}`);
-    else if (!output.size) issues.push(`Required deliverable is zero bytes: ${output.path}`);
+    const optional = ctx.allowedEntries.some(
+      (item) => item.path === output.path && item.optional === true
+    );
+    if (output.missing) {
+      if (optional) optionalNotes.push(`Optional deliverable not produced: ${output.path}`);
+      else issues.push(`Required deliverable is missing: ${output.path}`);
+    } else if (!output.size) {
+      if (optional) optionalNotes.push(`Optional deliverable is zero bytes: ${output.path}`);
+      else issues.push(`Required deliverable is zero bytes: ${output.path}`);
+    }
   }
   if (!ctx.allowedEntries.some((item) => item.action !== 'delete')) issues.push('No approved output deliverable was declared in the task plan.');
-  return { pass: 1, name: 'Snapshot & File/Schema Integrity', issues, guard, outputs, diff };
+  return { pass: 1, name: 'Snapshot & File/Schema Integrity', issues, optionalNotes, guard, outputs, diff };
 }
 
 async function runPass2(ctx, outputs) {
@@ -130,6 +141,20 @@ function parseJsonContent(content) {
   return null;
 }
 
+export function normalizeReviewEntries(items, limit) {
+  return (Array.isArray(items) ? items : []).slice(0, limit).map((item) => {
+    if (typeof item === 'string') return item.slice(0, 1500);
+    if (item && typeof item === 'object') {
+      try {
+        return JSON.stringify(item).slice(0, 1500);
+      } catch {
+        return '[Unserializable reviewer item]';
+      }
+    }
+    return String(item).slice(0, 1500);
+  });
+}
+
 async function reviewDeliverables(ctx) {
   const outputs = await readOutputs(ctx.session, ctx.allowedEntries, ctx.config, ctx.discovery.ocrBudget);
   const latestRevisionSources = [];
@@ -152,7 +177,12 @@ async function reviewDeliverables(ctx) {
     parseErrors: ctx.discovery.parseErrors,
     maxChars: 45000,
   });
-  const deliverables = outputs.map((file) => `DELIVERABLE ${file.path}\n${file.text || '[No extracted text]'}\nparse_error=${file.parseError || 'none'}\ntruncated=${Boolean(file.truncated)}`).join('\n\n').slice(0, 45000);
+  const optionalPaths = new Set(
+    ctx.allowedEntries.filter((item) => item.optional === true).map((item) => item.path)
+  );
+  const deliverables = outputs.map((file) =>
+    `DELIVERABLE ${optionalPaths.has(file.path) ? '[OPTIONAL; absence permitted]' : '[REQUIRED]'} ${file.path}\n${file.text || '[No extracted text]'}\nparse_error=${file.parseError || 'none'}\ntruncated=${Boolean(file.truncated)}`
+  ).join('\n\n').slice(0, 45000);
   const reviewMessages = [
     { role: 'system', content: 'You are a cautious document-quality reviewer. Inspect task requirements and actual on-disk deliverables. Return ONLY JSON with keys status (PASS, FAIL, or UNSURE), issues (array), evidence (array), completeness (array). Do not invent requirements. Every issue must cite an exact source quote and exact output path/sheet/cell when possible. Do not penalize an intentionally blank or rounded field unless task evidence requires otherwise. Compare against the latest effective revision, not stale drafts.' },
     { role: 'user', content: `TASK INSTRUCTION:\n${ctx.session.task.instruction}\n\nREVISION / SPEC EVIDENCE:\n${revisionSources}\n\nAPPROVED DELIVERABLES:\n${authorizedList(ctx.allowedEntries).join('\n')}\n\nACTUAL DELIVERABLE CONTENT READ BACK FROM DISK:\n${deliverables}\n\nCheck latest-revision consistency, requested deliverables, requested tables/headers/figures, unit consistency, and explicitly stated constraints. Return strict JSON.` },
@@ -173,9 +203,9 @@ async function reviewDeliverables(ctx) {
   }
   return {
     status: parsed.status,
-    issues: Array.isArray(parsed.issues) ? parsed.issues.slice(0, 20) : [],
-    evidence: Array.isArray(parsed.evidence) ? parsed.evidence.slice(0, 20) : [],
-    completeness: Array.isArray(parsed.completeness) ? parsed.completeness.slice(0, 30) : [],
+    issues: normalizeReviewEntries(parsed.issues, 20),
+    evidence: normalizeReviewEntries(parsed.evidence, 20),
+    completeness: normalizeReviewEntries(parsed.completeness, 30),
   };
 }
 
@@ -242,7 +272,7 @@ export async function runExitGate(ctx) {
   ];
   if (pass5.issues.length) summaryLines.push(`Unresolved hard issues: ${pass5.issues.join(' | ').slice(0, 5000)}`);
   if (review.issues?.length) summaryLines.push(`Review notes: ${review.issues.join(' | ').slice(0, 3000)}`);
-  const warnings = [...reports.flatMap((report) => report.warnings || []), ...(review.completeness || [])];
+  const warnings = [...reports.flatMap((report) => report.warnings || []), ...reports.flatMap((report) => report.optionalNotes || []), ...(review.completeness || [])];
   if (warnings.length) summaryLines.push(`Warnings: ${[...new Set(warnings)].join(' | ').slice(0, 3000)}`);
 
   log.info('Five-pass exit gate completed', { verified, hard_clear: hardClear, review_status: review.status, issue_count: pass5.issues.length });
