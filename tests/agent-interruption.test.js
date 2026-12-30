@@ -2,6 +2,9 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { AgentLoop } from '../src/agent/loop.js';
 import { gzipSync } from 'node:zlib';
+import { EventEmitter } from 'node:events';
+import { ProtocolSession } from '../src/protocol/session.js';
+import { McpBridge } from '../src/mcp/client.js';
 
 const toolName = 'mcp__test__search_123456';
 
@@ -479,5 +482,142 @@ test('discards an MCP result that arrives after session interruption', async () 
   assert.equal(
     loop.messages.some((message) => message.role === 'tool'),
     false,
+  );
+});
+
+test('evaluator cancellation aborts a pending real MCP request and propagates through the agent', async () => {
+  class FakeWebSocket extends EventEmitter {
+    readyState = 1;
+    frames = [];
+
+    send(raw) {
+      this.frames.push(JSON.parse(raw));
+    }
+  }
+
+  const ws = new FakeWebSocket();
+  const session = new ProtocolSession(ws, {
+    workdir: '/workspace',
+    instruction: 'Inspect the workspace and use the test MCP search tool.',
+    mcp_servers: [{ name: 'test', url: 'http://127.0.0.1:8002/mcp' }],
+  });
+
+  const respond = (id, status, payload) => {
+    ws.emit('message', JSON.stringify({
+      type: 'result',
+      id,
+      status,
+      headers: { 'content-type': 'application/json' },
+      body_b64: payload ? Buffer.from(JSON.stringify(payload)).toString('base64') : '',
+    }));
+  };
+
+  const bridge = new McpBridge(session);
+  const initialization = bridge.initialize();
+
+  for (let i = 0; i < 3; i++) {
+    const frame = ws.frames.at(-1);
+    assert.equal(frame.type, 'http');
+
+    const request = JSON.parse(Buffer.from(frame.body_b64, 'base64').toString());
+    if (request.method === 'initialize') {
+      respond(frame.id, 200, {
+        jsonrpc: '2.0',
+        id: request.id,
+        result: { protocolVersion: '2025-03-26', capabilities: {} },
+      });
+    } else if (request.method === 'notifications/initialized') {
+      respond(frame.id, 202, null);
+    } else if (request.method === 'tools/list') {
+      respond(frame.id, 200, {
+        jsonrpc: '2.0',
+        id: request.id,
+        result: {
+          tools: [{
+            name: 'search_files',
+            description: 'Search project files',
+            inputSchema: { type: 'object', properties: {} },
+          }],
+        },
+      });
+    } else {
+      assert.fail(`Unexpected initialization method: ${request.method}`);
+    }
+
+    await new Promise((resolve) => setImmediate(resolve));
+  }
+
+  await initialization;
+  assert.equal(bridge.listToolDefinitions().length, 1);
+
+  const model = {
+    configured: true,
+    async chat() {
+      const name = bridge.listToolDefinitions()[0]?.function.name;
+      return {
+        message: {
+          role: 'assistant',
+          content: '',
+          tool_calls: [{
+            id: 'integration-call-1',
+            type: 'function',
+            function: { name, arguments: '{}' },
+          }],
+        },
+      };
+    },
+  };
+
+  const loop = new AgentLoop({
+    model,
+    session,
+    config: {
+      maxAgentTurns: 4,
+      modelTimeoutMs: 30000,
+      maxFileContextChars: 1000,
+      enableOcr: false,
+    },
+    discovery: { context: 'Test workspace discovery.', parsedFiles: [] },
+    baseline: { map: new Map() },
+    mcpBridge: bridge,
+  });
+  loop.planAccepted = true;
+
+  const running = loop.continueWith('Continue the task.');
+
+  let callFrame;
+  for (let i = 0; i < 100; i++) {
+    callFrame = ws.frames.find((frame) => {
+      if (frame.type !== 'http') return false;
+      try {
+        return JSON.parse(Buffer.from(frame.body_b64, 'base64').toString()).method === 'tools/call';
+      } catch {
+        return false;
+      }
+    });
+    if (callFrame) break;
+    await new Promise((resolve) => setImmediate(resolve));
+  }
+
+  assert.ok(callFrame, 'Agent did not issue the expected real MCP tools/call request');
+
+  ws.emit('message', JSON.stringify({
+    type: 'cancel',
+    reason: 'integration test cancellation',
+  }));
+
+  await assert.rejects(running, /Task cancelled: integration test cancellation/);
+
+  assert.equal(session.cancelled, true);
+  assert.equal(session.doneSent, true);
+  assert.equal(
+    ws.frames.filter((frame) => frame.type === 'done').length,
+    1,
+    'cancellation must send exactly one done frame',
+  );
+  assert.equal(
+    loop.messages.some((message) => message.role === 'tool'),
+    false,
+    'cancelled MCP call must not become an ordinary tool result',
   );
 });
