@@ -113,9 +113,20 @@ function toolRelevance(entry, instruction) {
   const words = new Set(String(instruction || '').toLowerCase().match(/[a-z0-9_]{3,}/g) || []);
   const name = String(entry.tool.name || '').toLowerCase();
   const description = String(entry.tool.description || '').toLowerCase();
-  const haystack = `${name} ${description}`;
+  const schema = entry.tool.inputSchema || {};
+  const properties = schema.properties || {};
+  const schemaText = Object.entries(properties).map(([key, value]) => {
+    const details = value && typeof value === 'object' ? [
+      value.description || '',
+      ...(Array.isArray(value.enum) ? value.enum : []),
+    ].join(' ') : '';
+    return `${key} ${details}`;
+  }).join(' ');
+  const haystack = `${name} ${description} ${schemaText}`.toLowerCase();
   let score = 0;
-  for (const word of words) if (haystack.includes(word)) score += word.length >= 7 ? 3 : 1;
+  for (const word of words) {
+    if (haystack.includes(word)) score += word.length >= 7 ? 3 : 1;
+  }
   if (/(search|find|list|get|read|open|inspect|query)/.test(name)) score += 3;
   if (/(create|write|update|edit|save|export|calculate|formula)/.test(name)) score += 2;
   if (/(document|spreadsheet|sheet|excel|cad|ifc|email|file|project|drawing)/.test(haystack)) score += 2;
@@ -131,10 +142,12 @@ export class McpBridge {
     this.exposed = [];
     this.requestSequence = 0;
     this.discoveryIssues = [];
+    this.omittedToolCount = 0;
+    this.exposedToolCount = 0;
   }
 
   getAvailabilityNotice() {
-    if (this.discoveryIssues.length === 0) return '';
+    if (this.discoveryIssues.length === 0 && this.omittedToolCount === 0) return '';
 
     const details = this.discoveryIssues.map((issue) => {
       if (issue.reason === 'initialization_failed') {
@@ -146,7 +159,10 @@ export class McpBridge {
     return [
       'MCP AVAILABILITY WARNING:',
       ...details,
-      'Do not claim that all configured MCP sources or tools were inspected. Treat missing capabilities and unavailable results as limitations, and report them when relevant.',
+      ...(this.omittedToolCount > 0 ? [
+        `- ${this.omittedToolCount} discovered MCP tools were not exposed to the model; ${this.exposedToolCount} were selected by task relevance and context limits.`,
+      ] : []),
+      'The exposed MCP tool list is not necessarily complete. Do not claim that all tools or capabilities were inspected. If a required operation appears unavailable, report this limitation rather than assuming it does not exist.',
     ].join('\n');
   }
 
@@ -388,6 +404,8 @@ export class McpBridge {
       this.toolIndex.set(item.name, item);
     }
     const omitted = candidates.length - this.exposed.length;
+    this.omittedToolCount = omitted;
+    this.exposedToolCount = this.exposed.length;
     if (omitted > 0) {
       log.warn('MCP tool catalog reduced to protect model context', {
         total_tools: candidates.length,

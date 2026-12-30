@@ -731,3 +731,49 @@ test('MCP tool calls reject malformed structured content and metadata', async (t
     });
   }
 });
+
+test('MCP tool selection considers input-schema descriptions', async () => {
+  const tools = Array.from({ length: 80 }, (_, index) => ({
+    name: `unrelated_tool_${String(index).padStart(3, '0')}`,
+    description: 'Performs an unrelated operation',
+    inputSchema: { type: 'object', properties: {} },
+  }));
+
+  tools.push({
+    name: 'special_lookup',
+    description: 'Performs a lookup',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        query: {
+          type: 'string',
+          description: 'Search project files by filename',
+        },
+      },
+    },
+  });
+
+  const { bridge } = await bridgeForListPages([{ tools }]);
+  const exposed = bridge.listToolDefinitions();
+
+  assert.equal(exposed.length, 80);
+  assert.ok(
+    exposed.some((tool) => tool.function.name.includes('special_lookup')),
+    'tool relevant through its input schema should be exposed',
+  );
+});
+
+test('MCP availability notice reports tools omitted by exposure limits', async () => {
+  const tools = Array.from({ length: 81 }, (_, index) => ({
+    name: `catalogue_tool_${String(index).padStart(3, '0')}`,
+    description: 'A catalogue operation',
+    inputSchema: { type: 'object', properties: {} },
+  }));
+
+  const { bridge } = await bridgeForListPages([{ tools }]);
+  const notice = bridge.getAvailabilityNotice();
+
+  assert.match(notice, /1 discovered MCP tools were not exposed/i);
+  assert.match(notice, /80 were selected/i);
+  assert.match(notice, /not necessarily complete/i);
+});
