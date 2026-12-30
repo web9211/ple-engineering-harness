@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { parseCsv, scanErrorTokens, extractFileContent } from '../src/parsers/index.js';
+import { parseCsv, parseImage, scanErrorTokens, extractFileContent } from '../src/parsers/index.js';
+import sharp from 'sharp';
 import { inspectTextForEngineeringWarnings } from '../src/verification/physics.js';
 
 test('parseCsv handles quoted commas and escaped quotes', () => {
@@ -172,4 +173,71 @@ test('Excel parser limits worksheet count and reports omitted sheets', async () 
   assert.equal(result.omitted_sheets, 1);
   assert.equal(Object.keys(result.structured.sheets).length, 20);
   assert.equal(result.truncated, true);
+});
+
+
+test('OCR disabled mode does not initialize a worker', async () => {
+  const result = await parseImage(Buffer.from('not an image'), false, {
+    createWorkerFn: () => assert.fail('OCR worker must not initialize when disabled'),
+  });
+  assert.match(result, /OCR disabled/);
+});
+
+test('OCR rejects oversized image dimensions before initializing Tesseract', async () => {
+  const image = await sharp(Buffer.from(
+    '<svg width="6000" height="5000"><rect width="6000" height="5000" fill="white"/></svg>'
+  )).png().toBuffer();
+
+  await assert.rejects(
+    () => parseImage(image, true, {
+      createWorkerFn: () => assert.fail('Tesseract must not initialize for oversized images'),
+    }),
+    /25-megapixel limit/
+  );
+});
+
+test('OCR timeout terminates its worker and reports a bounded failure', async () => {
+  const image = await sharp({
+    create: { width: 20, height: 20, channels: 3, background: '#ffffff' },
+  }).png().toBuffer();
+  let terminated = false;
+
+  await assert.rejects(
+    () => parseImage(image, true, {
+      timeoutMs: 15,
+      createWorkerFn: async () => ({
+        recognize: () => new Promise(() => {}),
+        async terminate() { terminated = true; },
+      }),
+    }),
+    /OCR exceeded its 15 ms processing limit/
+  );
+  assert.equal(terminated, true);
+});
+
+test('OCR shared task budget prevents repeated image processing beyond its limit', async () => {
+  const image = await sharp({
+    create: { width: 20, height: 20, channels: 3, background: '#ffffff' },
+  }).png().toBuffer();
+
+  const ocrBudget = { maxImages: 1, used: 0, skipped: 0 };
+  let workerCreations = 0;
+
+  const createWorkerFn = async () => {
+    workerCreations += 1;
+    return {
+      async recognize() {
+        return { data: { text: 'recognized image text' } };
+      },
+      async terminate() {},
+    };
+  };
+
+  const first = await parseImage(image, true, { createWorkerFn, ocrBudget });
+  const second = await parseImage(image, true, { createWorkerFn, ocrBudget });
+
+  assert.match(first, /recognized image text/);
+  assert.match(second, /per-task limit of 1 images reached/);
+  assert.equal(workerCreations, 1);
+  assert.deepEqual(ocrBudget, { maxImages: 1, used: 1, skipped: 1 });
 });

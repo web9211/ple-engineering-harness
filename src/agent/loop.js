@@ -85,7 +85,11 @@ export class AgentLoop {
   }
 
   async parseFile(path, buffer) {
-    return await extractFileContent(path, buffer, { maxChars: this.config.maxFileContextChars * 2, enableOcr: this.config.enableOcr });
+    return await extractFileContent(path, buffer, {
+      maxChars: this.config.maxFileContextChars * 2,
+      enableOcr: this.config.enableOcr,
+      ocrBudget: this.discovery.ocrBudget,
+    });
   }
 
   async #callTools(message, { allowPlanOnly = false } = {}) {

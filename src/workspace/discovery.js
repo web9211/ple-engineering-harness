@@ -66,6 +66,7 @@ export async function discoverWorkspace(session, snapshot, config) {
   let skippedByFileLimit = 0;
   let skippedByByteLimit = 0;
   let skippedByFileSize = 0;
+  const ocrBudget = { maxImages: 12, used: 0, skipped: 0 };
 
   for (const file of ordered) {
     if (!TEXT_EXTENSIONS.has(file.ext)) continue;
@@ -94,6 +95,7 @@ export async function discoverWorkspace(session, snapshot, config) {
       const parsed = await extractFileContent(file.path, buffer, {
         maxChars: config.maxFileContextChars,
         enableOcr: config.enableOcr,
+        ocrBudget,
       });
       if (truncated) {
         parsed.truncated = true;
@@ -159,6 +161,7 @@ export async function discoverWorkspace(session, snapshot, config) {
     parsedFiles,
     parseErrors,
     revisionFiles,
+    ocrBudget,
     context,
     discovery: {
       files_read: discoveryFilesRead,
@@ -171,8 +174,8 @@ export async function discoverWorkspace(session, snapshot, config) {
   };
 }
 
-export async function readTaskFile(session, path, config) {
+export async function readTaskFile(session, path, config, ocrBudget) {
   const { buffer, size, truncated } = await session.readFile(path);
-  const parsed = await extractFileContent(path, buffer, { maxChars: config.maxFileContextChars * 2, enableOcr: config.enableOcr });
+  const parsed = await extractFileContent(path, buffer, { maxChars: config.maxFileContextChars * 2, enableOcr: config.enableOcr, ocrBudget });
   return { ...parsed, size, truncated };
 }

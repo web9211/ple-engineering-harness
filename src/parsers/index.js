@@ -1,5 +1,6 @@
 import { extname, basename } from 'node:path';
 import { log } from '../utils/log.js';
+import sharp from 'sharp';
 
 function clip(text, maxChars = 12000) {
   const value = String(text || '').replace(/\u0000/g, '').trim();
@@ -251,20 +252,85 @@ async function parseStep(buffer) {
   ].join('\n');
 }
 
-async function parseImage(buffer, enabled) {
+export async function parseImage(buffer, enabled, {
+  createWorkerFn,
+  timeoutMs = 45000,
+  ocrBudget,
+} = {}) {
   if (!enabled) return '[Image file: OCR disabled. Enable OCR only when image labels are needed.]';
-  const mod = await import('tesseract.js');
-  const createWorker = mod.createWorker || mod.default?.createWorker;
-  const worker = await createWorker('eng');
+
+  const MAX_IMAGE_BYTES = 10 * 1024 * 1024;
+  const MAX_IMAGE_PIXELS = 25_000_000;
+
+  if (!Buffer.isBuffer(buffer) || buffer.length === 0) {
+    throw new Error('OCR input is empty or invalid.');
+  }
+  if (buffer.length > MAX_IMAGE_BYTES) {
+    throw new Error('OCR skipped: image exceeds the 10 MB OCR input limit.');
+  }
+
+  let metadata;
   try {
-    const result = await worker.recognize(buffer);
+    metadata = await sharp(buffer, { limitInputPixels: MAX_IMAGE_PIXELS }).metadata();
+  } catch (error) {
+    if (/pixel limit/i.test(error.message || '')) {
+      throw new Error('OCR skipped: image dimensions exceed the 25-megapixel limit.');
+    }
+    throw error;
+  }
+  const pixels = Number(metadata.width) * Number(metadata.height);
+  if (!metadata.width || !metadata.height || !Number.isSafeInteger(pixels) || pixels > MAX_IMAGE_PIXELS) {
+    throw new Error('OCR skipped: image dimensions are missing or exceed the 25-megapixel limit.');
+  }
+
+  if (ocrBudget) {
+    if (!Number.isInteger(ocrBudget.maxImages) || !Number.isInteger(ocrBudget.used)
+        || !Number.isInteger(ocrBudget.skipped)) {
+      throw new Error('OCR task budget is invalid.');
+    }
+    if (ocrBudget.used >= ocrBudget.maxImages) {
+      ocrBudget.skipped += 1;
+      return `[Image file: OCR skipped; per-task limit of ${ocrBudget.maxImages} images reached.]`;
+    }
+    ocrBudget.used += 1;
+  }
+
+  let worker;
+  let timedOut = false;
+  let timer;
+
+  const workerPromise = (async () => {
+    let factory = createWorkerFn;
+    if (!factory) {
+      const mod = await import('tesseract.js');
+      factory = mod.createWorker || mod.default?.createWorker;
+    }
+    if (typeof factory !== 'function') throw new Error('Tesseract worker factory is unavailable.');
+    const created = await factory('eng');
+    worker = created;
+    if (timedOut) await created.terminate().catch(() => {});
+    return created;
+  })();
+
+  const timeout = new Promise((_, reject) => {
+    timer = setTimeout(() => {
+      timedOut = true;
+      if (worker) void worker.terminate().catch(() => {});
+      reject(new Error(`OCR exceeded its ${timeoutMs} ms processing limit.`));
+    }, timeoutMs);
+  });
+
+  try {
+    const activeWorker = await Promise.race([workerPromise, timeout]);
+    const result = await Promise.race([activeWorker.recognize(buffer), timeout]);
     return result.data?.text || '';
   } finally {
-    await worker.terminate();
+    clearTimeout(timer);
+    if (worker && !timedOut) await worker.terminate();
   }
 }
 
-export async function extractFileContent(path, buffer, { maxChars = 12000, enableOcr = false } = {}) {
+export async function extractFileContent(path, buffer, { maxChars = 12000, enableOcr = false, ocrBudget } = {}) {
   const ext = extname(path).toLowerCase();
   const output = {
     path,
@@ -311,7 +377,7 @@ export async function extractFileContent(path, buffer, { maxChars = 12000, enabl
     } else if (ext === '.docx') output.text = await parseDocx(buffer);
     else if (ext === '.ifc') output.text = await parseIfc(buffer);
     else if (['.step', '.stp', '.iges', '.igs'].includes(ext)) output.text = await parseStep(buffer);
-    else if (['.png', '.jpg', '.jpeg', '.webp', '.bmp', '.tif', '.tiff'].includes(ext)) output.text = await parseImage(buffer, enableOcr);
+    else if (['.png', '.jpg', '.jpeg', '.webp', '.bmp', '.tif', '.tiff'].includes(ext)) output.text = await parseImage(buffer, enableOcr, { ocrBudget });
     else {
       // Keep binary inputs visible without dumping arbitrary bytes into the prompt.
       const ascii = buffer.toString('latin1').replace(/[^\x20-\x7e\r\n\t]/g, ' ');
