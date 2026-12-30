@@ -1,4 +1,5 @@
 import { extname, basename } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { log } from '../utils/log.js';
 import sharp from 'sharp';
 
@@ -306,7 +307,10 @@ export async function parseImage(buffer, enabled, {
       factory = mod.createWorker || mod.default?.createWorker;
     }
     if (typeof factory !== 'function') throw new Error('Tesseract worker factory is unavailable.');
-    const created = await factory('eng');
+    const langPath = fileURLToPath(
+      new URL('../../node_modules/@tesseract.js-data/eng/4.0.0_best_int/', import.meta.url)
+    );
+    const created = await factory('eng', 1, { langPath });
     worker = created;
     if (timedOut) await created.terminate().catch(() => {});
     return created;
