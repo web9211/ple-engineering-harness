@@ -14,15 +14,16 @@
     "test:smoke": "node scripts/smoke-test.mjs"
   },
   "dependencies": {
-    "ws": "^8.18.3",
-    "undici": "^7.22.0",
-    "pdf-parse": "^2.4.5",
-    "xlsx": "https://cdn.sheetjs.com/xlsx-0.20.3/xlsx-0.20.3.tgz",
-    "mammoth": "^1.13.1",
     "dxf-parser": "^1.1.2",
-    "web-ifc": "^0.0.81",
+    "mammoth": "^1.13.1",
     "occt-import-js": "^0.0.23",
+    "pdf-parse": "^2.4.5",
+    "sharp": "^0.35.6",
     "tesseract.js": "^7.0.0",
+    "undici": "^7.22.0",
+    "web-ifc": "^0.0.81",
+    "ws": "^8.18.3",
+    "xlsx": "https://cdn.sheetjs.com/xlsx-0.20.3/xlsx-0.20.3.tgz",
     "yaml": "^2.8.1"
   }
 }

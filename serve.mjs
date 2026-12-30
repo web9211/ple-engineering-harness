@@ -5,6 +5,7 @@ import { ModelClient } from './src/models/client.js';
 import { McpBridge } from './src/mcp/client.js';
 import { createBaseline, enforceWorkspaceGuard } from './src/workspace/snapshot.js';
 import { discoverWorkspace } from './src/workspace/discovery.js';
+import { runVisionPipeline } from './src/vision/pipeline.js';
 import { AgentLoop } from './src/agent/loop.js';
 import { runExitGate } from './src/verification/exit-gate.js';
 import { log } from './src/utils/log.js';
@@ -44,6 +45,11 @@ async function handleTask(ws, task) {
     session.log('PLE engineering harness started: workspace discovery and baseline protection.');
     baseline = await createBaseline(session);
     const discovery = await discoverWorkspace(session, baseline, config);
+    const vision = await runVisionPipeline(session, discovery, config);
+    if (vision.context) discovery.context += '\n\n' + vision.context;
+    if (vision.status !== 'disabled') {
+      session.log(`Vision pipeline: ${vision.status}; images analyzed: ${vision.imagesAnalyzed}; images skipped: ${vision.imagesSkipped}.`);
+    }
     const mcpBridge = new McpBridge(session);
     const mcpTools = await mcpBridge.initialize();
     session.log(`Discovered ${discovery.files.length} workspace files; ${mcpTools.length} task MCP tools available.`);

@@ -22,6 +22,13 @@ export function getConfig() {
     modelMaxTokens: num('MODEL_MAX_TOKENS', 32000, 1024, 64000),
     modelTimeoutMs: num('MODEL_TIMEOUT_MS', 1740000, 30000, 1800000),
     enableOcr: process.env.ENABLE_OCR === '1',
+    visionTimeoutMs: num('VISION_TIMEOUT_MS', 120000, 15000, 180000),
+    visionProvider: !officialMode && process.env.GROQ_API_KEY ? {
+      name: 'groq-vision',
+      baseUrl: process.env.GROQ_BASE_URL || 'https://api.groq.com/openai/v1',
+      apiKey: process.env.GROQ_API_KEY,
+      model: process.env.GROQ_VISION_MODEL || 'qwen/qwen3.8-27b',
+    } : null,
     officialMode,
     providerFallbackEnabled,
     modelProviderCycles: providerFallbackEnabled
