@@ -174,8 +174,10 @@ test('ProtocolSession still permits safe URLs under the configured MCP path', as
   });
 
   let captured;
-  session.request = async (payload) => {
+  let localTimeout;
+  session.request = async (payload, timeoutSec) => {
     captured = payload;
+    localTimeout = timeoutSec;
     return { status: 200, headers: {}, body_b64: '' };
   };
 
@@ -184,6 +186,8 @@ test('ProtocolSession still permits safe URLs under the configured MCP path', as
   );
 
   assert.equal(captured.type, 'http');
+  assert.equal(captured.timeout_sec, 600);
+  assert.equal(localTimeout, 600);
   assert.equal(captured.url, 'http://127.0.0.1:8000/mcp/tools?mode=list');
   assert.equal(result.status, 200);
 });

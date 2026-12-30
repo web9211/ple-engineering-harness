@@ -239,6 +239,7 @@ export class ProtocolSession {
     if (bodyBuffer.length > 10 * 1024 * 1024) throw new Error('MCP request body exceeds 10 MB');
     const result = await this.request({
       type: 'http', method, url: target.toString(), headers,
+      timeout_sec: 600,
       ...(bodyBuffer.length ? { body_b64: bodyBuffer.toString('base64') } : {}),
     }, 600);
     return {
