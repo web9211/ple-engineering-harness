@@ -6,6 +6,9 @@ function createContext(content, truncated = false) {
   return {
     session: {
       workdir: '/workspace',
+      async exec() {
+        return { exit_code: 0, output: '' };
+      },
       async readFile() {
         const buffer = Buffer.from(content);
         return { buffer, size: buffer.length, truncated };
@@ -13,6 +16,33 @@ function createContext(content, truncated = false) {
     },
   };
 }
+
+test('read_file blocks symlinks in parent directories and the target before reading', async () => {
+  let checkedCommand = '';
+  let readCalled = false;
+  const context = {
+    session: {
+      workdir: '/workspace',
+      async exec(command) {
+        checkedCommand = command;
+        return { exit_code: 42, output: 'SYMLINK_READ_PATH' };
+      },
+      async readFile() {
+        readCalled = true;
+        throw new Error('read_file must not follow a symlink');
+      },
+    },
+  };
+
+  await assert.rejects(
+    () => executeTool('read_file', { path: 'references/source.pdf' }, context),
+    /Read blocked:.*symlink/i,
+  );
+
+  assert.match(checkedCommand, /'\/workspace\/references'/);
+  assert.match(checkedCommand, /'\/workspace\/references\/source\.pdf'/);
+  assert.equal(readCalled, false);
+});
 
 test('read_file marks content clipped by its 25000-character preview', async () => {
   const source = 'x'.repeat(25010);

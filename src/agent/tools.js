@@ -172,19 +172,38 @@ function structuredPreview(structured) {
 }
 function shellQuote(value) { return `'${String(value).replace(/'/g, `'\\''`)}'`; }
 
-async function assertNoSymlinkInWritePath(session, path) {
-  const workdir = String(session.workdir || '/app').replace(/\/+$/, '');
-  const relative = path.startsWith(`${workdir}/`) ? path.slice(workdir.length + 1) : path.replace(/^\.\//, '');
+async function assertNoSymlinkInPath(session, path, operation) {
+  const label = operation === 'read' ? 'Read' : 'Write';
+  const marker = operation === 'read' ? 'SYMLINK_READ_PATH' : 'SYMLINK_WRITE_PATH';
+  const workdir = String(session.workdir || '/app').replace(/\/+$/, '') || '/';
+  const prefix = workdir === '/' ? '/' : `${workdir}/`;
+  const relative = path.startsWith(prefix)
+    ? path.slice(prefix.length)
+    : path.replace(/^\.\/+/, '');
   const segments = relative.split('/').filter(Boolean);
-  if (!segments.length || segments.some((part) => part === '.' || part === '..')) throw new Error('Write blocked: invalid or escaping path');
-  let current = workdir;
-  const checks = [`if [ -L ${shellQuote(workdir)} ]; then echo 'SYMLINK_WRITE_PATH'; exit 42; fi`];
-  for (const segment of segments) {
-    current += `/${segment}`;
-    checks.push(`if [ -L ${shellQuote(current)} ]; then echo 'SYMLINK_WRITE_PATH'; exit 42; fi`);
+  if (!segments.length || segments.some((part) => part === '.' || part === '..')) {
+    throw new Error(`${label} blocked: invalid or escaping path`);
   }
+
+  let current = workdir;
+  const checks = [`if [ -L ${shellQuote(workdir)} ]; then echo '${marker}'; exit 42; fi`];
+  for (const segment of segments) {
+    current = current === '/' ? `/${segment}` : `${current}/${segment}`;
+    checks.push(`if [ -L ${shellQuote(current)} ]; then echo '${marker}'; exit 42; fi`);
+  }
+
   const result = await session.exec(checks.join('\n'), 30);
-  if (result.exit_code !== 0) throw new Error(`Write blocked: destination or a parent directory is a symlink (${path}).`);
+  if (result.exit_code !== 0) {
+    throw new Error(`${label} blocked: destination or a parent directory is a symlink (${path}).`);
+  }
+}
+
+async function assertNoSymlinkInReadPath(session, path) {
+  return assertNoSymlinkInPath(session, path, 'read');
+}
+
+async function assertNoSymlinkInWritePath(session, path) {
+  return assertNoSymlinkInPath(session, path, 'write');
 }
 
 export async function executeTool(name, args, context) {
@@ -205,6 +224,7 @@ export async function executeTool(name, args, context) {
   }
   if (name === 'read_file') {
     const safePath = normalizeReadPath(args.path, session.workdir);
+    await assertNoSymlinkInReadPath(session, safePath);
     const { buffer, size, truncated } = await session.readFile(safePath);
     const ext = String(args.path).toLowerCase().split('.').pop();
     if (['pdf', 'xlsx', 'xls', 'xlsm', 'docx', 'dxf', 'ifc', 'step', 'stp', 'iges', 'igs', 'png', 'jpg', 'jpeg', 'webp', 'csv', 'tsv'].includes(ext)) {
