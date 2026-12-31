@@ -17,31 +17,33 @@ function createContext(content, truncated = false) {
   };
 }
 
-test('read_file blocks symlinks in parent directories and the target before reading', async () => {
-  let checkedCommand = '';
+test('read_file delegates path safety to the centralized session reader', async () => {
+  let execCalled = false;
   let readCalled = false;
   const context = {
     session: {
       workdir: '/workspace',
-      async exec(command) {
-        checkedCommand = command;
-        return { exit_code: 42, output: 'SYMLINK_READ_PATH' };
+      async exec() {
+        execCalled = true;
+        throw new Error('Agent wrapper must not run a duplicate path check');
       },
-      async readFile() {
+      async readFile(path) {
         readCalled = true;
-        throw new Error('read_file must not follow a symlink');
+        assert.equal(path, 'references/source.txt');
+        return { buffer: Buffer.from('source'), size: 6, truncated: false };
       },
     },
   };
 
-  await assert.rejects(
-    () => executeTool('read_file', { path: 'references/source.pdf' }, context),
-    /Read blocked:.*symlink/i,
+  const result = await executeTool(
+    'read_file',
+    { path: 'references/source.txt' },
+    context,
   );
 
-  assert.match(checkedCommand, /'\/workspace\/references'/);
-  assert.match(checkedCommand, /'\/workspace\/references\/source\.pdf'/);
-  assert.equal(readCalled, false);
+  assert.equal(execCalled, false);
+  assert.equal(readCalled, true);
+  assert.equal(result.path, 'references/source.txt');
 });
 
 test('read_file marks content clipped by its 25000-character preview', async () => {

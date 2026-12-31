@@ -470,3 +470,39 @@ test('ProtocolSession blocks reads through symlink targets and parent directorie
     assert.equal(ws.sent.length, 0);
   }
 });
+
+
+test("ProtocolSession rejects file writes above the evaluator's byte limit", async () => {
+  const ws = new FakeWebSocket();
+  const session = new ProtocolSession(ws, {
+    type: 'task', protocol: 1, workdir: '/app',
+    limits: { max_write_bytes: 10_000_000 },
+  });
+
+  await assert.rejects(
+    () => session.writeFile('large.bin', Buffer.alloc(10_000_001)),
+    /limited to 10000000 bytes/,
+  );
+  assert.equal(ws.sent.length, 0);
+});
+
+test('ProtocolSession rejects MCP request bodies above the evaluator byte limit', async () => {
+  const ws = new FakeWebSocket();
+  const session = new ProtocolSession(ws, {
+    type: 'task',
+    protocol: 1,
+    workdir: '/app',
+    mcp_servers: [{ name: 'mcp', url: 'http://127.0.0.1:8000/mcp/' }],
+  });
+
+  await assert.rejects(
+    () => session.http(
+      'http://127.0.0.1:8000/mcp/',
+      'POST',
+      {},
+      Buffer.alloc(10_000_001),
+    ),
+    /10,000,000 bytes/,
+  );
+  assert.equal(ws.sent.length, 0);
+});

@@ -1,4 +1,4 @@
-import { assertNoSymlinkInReadPath, assertNoSymlinkInWritePath } from '../workspace/path-safety.js';
+import { assertNoSymlinkInWritePath } from '../workspace/path-safety.js';
 import { PLAN_TOOL } from './prompt.js';
 import { log } from '../utils/log.js';
 
@@ -197,7 +197,6 @@ export async function executeTool(name, args, context) {
   }
   if (name === 'read_file') {
     const safePath = normalizeReadPath(args.path, session.workdir);
-    await assertNoSymlinkInReadPath(session, safePath);
     const { buffer, size, truncated } = await session.readFile(safePath);
     const ext = String(args.path).toLowerCase().split('.').pop();
     if (['pdf', 'xlsx', 'xls', 'xlsm', 'docx', 'dxf', 'ifc', 'step', 'stp', 'iges', 'igs', 'png', 'jpg', 'jpeg', 'webp', 'csv', 'tsv'].includes(ext)) {

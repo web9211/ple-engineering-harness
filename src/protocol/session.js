@@ -2,6 +2,7 @@ import { assertNoSymlinkInReadPath } from '../workspace/path-safety.js';
 import { log } from '../utils/log.js';
 
 const MAX_FRAME_BYTES = 16 * 1024 * 1024;
+const MAX_PROTOCOL_BODY_BYTES = 10_000_000;
 const MAX_IN_FLIGHT = 8;
 const MAX_QUEUED_REQUESTS = 32;
 const MIN_REMAINING_FOR_REQUEST_SEC = 3;
@@ -208,7 +209,7 @@ export class ProtocolSession {
   async writeFile(path, content, append = false) {
     if (typeof path !== 'string' || !path.trim() || path.includes('\0')) throw new Error('Invalid file path');
     const buffer = Buffer.isBuffer(content) ? content : Buffer.from(String(content), 'utf8');
-    const maxBytes = Math.min(10 * 1024 * 1024, Number(this.limits.max_write_bytes) || 10 * 1024 * 1024);
+    const maxBytes = Math.min(MAX_PROTOCOL_BODY_BYTES, Number(this.limits.max_write_bytes) || MAX_PROTOCOL_BODY_BYTES);
     if (buffer.length > maxBytes) throw new Error(`File writes are limited to ${maxBytes} bytes per protocol request`);
     return this.request({
       type: 'write_file', path, content_b64: buffer.toString('base64'), append: Boolean(append),
@@ -238,7 +239,7 @@ export class ProtocolSession {
     });
     if (!allowed) throw new Error('HTTP destination is not one of this task\'s MCP servers (path restriction)');
     const bodyBuffer = Buffer.isBuffer(body) ? body : Buffer.from(String(body), 'utf8');
-    if (bodyBuffer.length > 10 * 1024 * 1024) throw new Error('MCP request body exceeds 10 MB');
+    if (bodyBuffer.length > MAX_PROTOCOL_BODY_BYTES) throw new Error('MCP request body exceeds 10,000,000 bytes');
     const result = await this.request({
       type: 'http', method, url: target.toString(), headers,
       timeout_sec: 600,
