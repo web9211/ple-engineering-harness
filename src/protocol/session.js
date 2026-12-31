@@ -1,3 +1,4 @@
+import { assertNoSymlinkInReadPath } from '../workspace/path-safety.js';
 import { log } from '../utils/log.js';
 
 const MAX_FRAME_BYTES = 16 * 1024 * 1024;
@@ -198,6 +199,7 @@ export class ProtocolSession {
 
   async readFile(path) {
     if (typeof path !== 'string' || !path.trim() || path.includes('\0')) throw new Error('Invalid file path');
+    await assertNoSymlinkInReadPath(this, path);
     const result = await this.request({ type: 'read_file', path }, 120);
     const buffer = Buffer.from(result.content_b64 || '', 'base64');
     return { buffer, size: Number(result.size ?? buffer.length), truncated: Boolean(result.truncated) };

@@ -65,8 +65,17 @@ async function runPass1(ctx) {
   for (const item of guard.unauthorized) issues.push(`Unauthorized ${item.change} workspace path detected (not automatically restored): ${item.path}.`);
   const current = await scanWorkspace(ctx.session);
   const diff = diffSnapshots(ctx.baseline.map, current);
-  const allowed = new Map(ctx.allowedEntries.map((entry) => [entry.path, entry.action]));
-  // enforceWorkspaceGuard already compares every create/modify/delete against the allowlist.
+  const observedByAction = {
+    create: new Set(diff.created),
+    modify: new Set(diff.modified),
+    delete: new Set(diff.deleted),
+  };
+  for (const item of ctx.allowedEntries) {
+    if (item.optional === true) continue;
+    if (!observedByAction[item.action]?.has(item.path)) {
+      issues.push('Required planned action was not performed: ' + item.action + ' ' + item.path + '.');
+    }
+  }
   const outputs = await readOutputs(ctx.session, ctx.allowedEntries, ctx.config, ctx.discovery.ocrBudget);
   const optionalNotes = [];
   for (const output of outputs) {

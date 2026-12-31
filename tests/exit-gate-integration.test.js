@@ -317,3 +317,19 @@ test('incorrect reported axial stress fails independent verification', async (t)
   assert.equal(result.verified, false);
   assert.equal(result.hardClear, false);
 });
+
+test('required planned modification that was not performed blocks verification', async (t) => {
+  const original = 'Original engineering data.\n';
+  const f = await fixture(t, {
+    inputFiles: { 'report.txt': original },
+    deliverable: false,
+    allowedEntries: [{ path: 'report.txt', action: 'modify' }],
+  });
+
+  const result = await runExitGate(f.ctx);
+
+  assert.equal(result.verified, false);
+  assert.equal(result.hardClear, false);
+  assert.ok(result.reports[0].issues.some((issue) =>
+    issue.includes('Required planned action was not performed: modify report.txt')));
+});

@@ -415,3 +415,58 @@ test('ProtocolSession never exceeds eight in-flight requests when queued request
     await cleanup;
   }
 });
+
+
+test('ProtocolSession rejects absolute reads outside the task workspace', async () => {
+  const ws = new FakeWebSocket();
+  const session = new ProtocolSession(ws, {
+    type: 'task',
+    protocol: 1,
+    workdir: '/app',
+    limits: {},
+  });
+
+  let execCalled = false;
+  session.exec = async () => {
+    execCalled = true;
+    return { exit_code: 0, output: '' };
+  };
+
+  await assert.rejects(
+    () => session.readFile('/etc/passwd'),
+    /outside the task workspace/,
+  );
+
+  assert.equal(execCalled, false);
+  assert.equal(ws.sent.length, 0);
+});
+test('ProtocolSession blocks reads through symlink targets and parent directories', async () => {
+  const cases = [
+    { path: '/app/linked-file', checked: "'/app/linked-file'" },
+    { path: '/app/linked-dir/file.txt', checked: "'/app/linked-dir'" },
+  ];
+
+  for (const item of cases) {
+    const ws = new FakeWebSocket();
+    const session = new ProtocolSession(ws, {
+      type: 'task',
+      protocol: 1,
+      workdir: '/app',
+      limits: {},
+    });
+    let checkedCommand = '';
+
+    session.exec = async (command) => {
+      checkedCommand = command;
+      return { exit_code: 1, output: 'SYMLINK_READ_PATH' };
+    };
+
+    await assert.rejects(
+      () => session.readFile(item.path),
+      /symlink/,
+    );
+
+    assert.ok(checkedCommand.includes(item.checked));
+    assert.equal(ws.sent.length, 0);
+  }
+});
