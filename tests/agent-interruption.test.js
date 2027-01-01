@@ -69,6 +69,13 @@ function createFixture({ model, call }) {
   });
 
   loop.planAccepted = true;
+  loop.allowedMcpTools.add(toolName);
+  loop.allowedMcpPolicies.set(toolName, {
+    name: toolName,
+    effect: 'read',
+    effect_evidence: 'Inspect the workspace and use the test MCP search tool.',
+    argument_policy: [],
+  });
   return { loop, session };
 }
 
@@ -582,6 +589,14 @@ test('evaluator cancellation aborts a pending real MCP request and propagates th
     mcpBridge: bridge,
   });
   loop.planAccepted = true;
+  const integrationToolName = bridge.listToolDefinitions()[0].function.name;
+  loop.allowedMcpTools.add(integrationToolName);
+  loop.allowedMcpPolicies.set(integrationToolName, {
+    name: integrationToolName,
+    effect: 'read',
+    effect_evidence: 'Inspect the workspace and use the test MCP search tool.',
+    argument_policy: [],
+  });
 
   const running = loop.continueWith('Continue the task.');
 

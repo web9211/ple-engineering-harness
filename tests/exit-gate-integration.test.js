@@ -248,11 +248,12 @@ test('axial stress is independently recalculated from input and approved output 
         area: { file: 'loads.csv', row: 2, column: 3, unit: 'mm2' },
       },
       reported: {
-        file: 'report.csv', row: 2, column: 2, unit: 'MPa', tolerance_pct: 1,
+        file: 'report.csv', row: 2, column: 2, unit: 'MPa',
       },
       limit: {
         operator: 'max',
-        value: 250000000,
+        value: 250,
+        unit: 'MPa',
         evidence: 'shall not exceed 250 MPa',
       },
     }],
@@ -288,11 +289,12 @@ test('incorrect reported axial stress fails independent verification', async (t)
         area: { file: 'loads.csv', row: 2, column: 3, unit: 'mm2' },
       },
       reported: {
-        file: 'report.csv', row: 2, column: 2, unit: 'MPa', tolerance_pct: 1,
+        file: 'report.csv', row: 2, column: 2, unit: 'MPa',
       },
       limit: {
         operator: 'max',
-        value: 250000000,
+        value: 250,
+        unit: 'MPa',
         evidence: 'shall not exceed 250 MPa',
       },
     }],

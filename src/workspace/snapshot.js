@@ -169,7 +169,180 @@ function newFileNameMatchesEvidence(path, evidence) {
   return nameTokens.length > 0 && nameTokens.some((token) => evidenceTokens.has(token));
 }
 
+function hasPathSpecificOptionalIntent(path, evidence) {
+  const filename = path.split('/').pop() || '';
+  const stem = filename.replace(/\.[^.]+$/, '').toLowerCase();
+  const nameTokens = [...new Set(
+    stem.split(/[^a-z0-9]+/).filter((token) => token.length >= 3)
+  )];
+  const words = normalizeEvidenceText(evidence).match(/[a-z0-9]+/g) || [];
+  const copulas = new Set([
+    'is', 'are', 'was', 'were', 'be', 'remains',
+    'marked', 'labelled', 'labeled', 'considered', 'deemed',
+  ]);
+  const obligations = new Set(['required', 'mandatory', 'must', 'shall']);
+
+  for (const token of nameTokens) {
+    for (let index = 0; index < words.length; index++) {
+      if (words[index] !== token) continue;
+
+      const nearby = words.slice(
+        Math.max(0, index - 3),
+        Math.min(words.length, index + 4),
+      );
+      if (nearby.some((word) => obligations.has(word))) continue;
+
+      for (let optionIndex = 0; optionIndex < words.length; optionIndex++) {
+        if (!['optional', 'optionally'].includes(words[optionIndex])) continue;
+
+        const preceding = words.slice(Math.max(0, optionIndex - 2), optionIndex);
+        if (preceding.includes('not') || preceding.includes('never')) continue;
+
+        if (optionIndex < index && index - optionIndex <= 4) return true;
+
+        if (
+          index < optionIndex &&
+          optionIndex - index <= 3 &&
+          words.slice(index + 1, optionIndex).some((word) => copulas.has(word))
+        ) {
+          return true;
+        }
+      }
+
+      for (let i = 0; i < words.length; i++) {
+        if (words[i] === 'may') {
+          for (let j = i + 1; j <= Math.min(words.length - 1, i + 3); j++) {
+            if (words[j] !== 'include') continue;
+            if (!words.slice(i + 1, j).every((word) =>
+              ['also', 'optionally'].includes(word)
+            )) continue;
+            if (index > j && index - j <= 4) return true;
+          }
+        }
+
+        const conditions = [
+          ['if', 'applicable'],
+          ['if', 'available'],
+          ['if', 'needed'],
+          ['where', 'applicable'],
+          ['as', 'needed'],
+        ];
+
+        for (const [first, second] of conditions) {
+          if (words[i] !== first || words[i + 1] !== second) continue;
+          if (index < i && i - index <= 4) return true;
+          if (index > i + 1 && index - (i + 1) <= 4) return true;
+        }
+      }
+    }
+  }
+
+  return false;
+}
+
+
+function hasPathSpecificModifyProhibition(targetPath, instructionText) {
+  const target = String(targetPath ?? '')
+    .replace(/\\/g, '/')
+    .replace(/^\.\/+/, '')
+    .replace(/\/+/g, '/')
+    .toLowerCase();
+
+  const basename = target.split('/').pop() || '';
+  const stem = basename.replace(/\.[^.]+$/, '');
+  const variants = [...new Set([
+    target,
+    basename,
+    stem,
+    basename.replace(/[-_.]+/g, ' '),
+    stem.replace(/[-_.]+/g, ' ')
+  ].filter(Boolean))];
+
+  const escapeRegex = (value) => value
+    .split('')
+    .map((char) => '\\^$.*+?()[]{}|'.includes(char) ? '\\' + char : char)
+    .join('');
+
+  const mentionsTarget = (clause) => variants.some((variant) => {
+    const expression = new RegExp(
+      '(^|[^a-z0-9])' +
+      variant.split(/\s+/).map(escapeRegex).join('\\s+') +
+      '(?=$|[^a-z0-9])',
+      'i'
+    );
+    return expression.test(clause);
+  });
+
+  const mutation = /\b(?:modify|modifying|edit|editing|change|changing|alter|altering|overwrite|overwriting|replace|replacing|revise|revising|update|updating|patch|patching|write|writing|append|appending|touch|touching|save|saving)\b/i;
+
+  const directProhibition =
+    /\b(?:do\s+not|don't|must\s+not|shall\s+not|may\s+not|cannot|can't|can\s+not|not\s+permitted\s+to|not\s+allowed\s+to|not\s+authori[sz]ed\s+to|prohibited\s+from|forbidden\s+to|barred\s+from|avoid|refrain\s+from|never|not\s+to)\b[\s\S]{0,100}\b(?:modify|modifying|edit|editing|change|changing|alter|altering|overwrite|overwriting|replace|replacing|revise|revising|update|updating|patch|patching|write|writing|append|appending|touch|touching|save|saving)\b/i;
+
+  const globalScope =
+    /\b(?:any|all|every|each|no)\s+(?:(?:existing|provided|original|source|input|workspace|project|other)\s+)*(?:files?|documents?|spreadsheets?|workbooks?|drawings?|models?|images?|artifacts?|deliverables?)\b/i;
+
+  const genericObjects = new Set([
+    'file', 'files', 'document', 'documents', 'spreadsheet',
+    'spreadsheets', 'workbook', 'workbooks', 'drawing', 'drawings',
+    'model', 'models', 'image', 'images', 'artifact', 'artifacts',
+    'deliverable', 'deliverables', 'workspace', 'repository',
+    'project', 'it', 'them', 'this', 'that', 'these', 'those',
+    'any', 'all', 'every', 'each'
+  ]);
+
+  const controlWords = new Set([
+    'without', 'unless', 'until', 'except', 'if', 'when',
+    'before', 'after', 'with', 'because', 'as', 'by'
+  ]);
+
+  const hasSpecificObject = (clause) => {
+    const action = mutation.exec(clause);
+    if (!action) {
+      const passiveTarget = clause.match(
+        /\b(?:modifications?|changes?|edits?|alterations?)\s+(?:of|to|for)\s+(?:the\s+|a\s+|an\s+)?([a-z][a-z0-9_-]*)/i
+      );
+      return Boolean(
+        passiveTarget &&
+        !genericObjects.has(passiveTarget[1].toLowerCase())
+      );
+    }
+
+    const tail = clause.slice(action.index + action[0].length)
+      .trim()
+      .replace(/^(?:(?:the|a|an|this|that|these|those|original|existing|provided|source|current)\s+)+/i, '');
+
+    const firstWord = tail.match(/^([a-z][a-z0-9_-]*)/i)?.[1]?.toLowerCase();
+    return Boolean(firstWord && !genericObjects.has(firstWord) && !controlWords.has(firstWord));
+  };
+
+  const clauses = String(instructionText ?? '')
+    .replace(/\r\n?/g, '\n')
+    .split(/\n+|;\s*|(?<=[.!?])\s+|,\s*(?=(?:but\b|however\b|and\s+(?:do\s+not|don't|must\s+not|shall\s+not|may\s+not|cannot|can't)))/i)
+    .map((clause) => clause.trim())
+    .filter(Boolean);
+
+  for (const clause of clauses) {
+    const directDenied = directProhibition.test(clause);
+    const passiveDeniedHere =
+      /\b(?:modification|modifications|change|changes|edit|edits|alteration|alterations)\b.{0,80}\b(?:not\s+permitted|not\s+allowed|prohibited|forbidden|disallowed)\b/i.test(clause) ||
+      /\b(?:must|shall|may|can)\s+not\s+be\s+(?:modified|edited|changed|altered|overwritten|replaced|updated)\b/i.test(clause) ||
+      /\b(?:must|shall)\s+remain\s+(?:unchanged|untouched)\b/i.test(clause) ||
+      /\b(?:leave|keep)\b.{0,60}\b(?:unchanged|untouched)\b/i.test(clause) ||
+      /\b(?:read[- ]only|immutable)\b/i.test(clause);
+
+    if (!directDenied && !passiveDeniedHere) continue;
+    if (mentionsTarget(clause)) return true;
+    if (globalScope.test(clause)) return true;
+    if (!hasSpecificObject(clause)) return true;
+  }
+
+  return false;
+}
+
+
 function hasPathSpecificModifyIntent(instruction, path) {
+  if (hasPathSpecificModifyProhibition(path, instruction)) return false;
+
   return String(instruction || '')
     .split(/[\n!?;]+|\.\s+/)
     .some((clause) => {
@@ -216,8 +389,10 @@ export function validatePlan(plan, instruction, parsedFiles, baseline, workdir) 
         : existed && pathWasNamed && hasPathSpecificDeleteIntent(instruction, item.path);
 
     const optionalValid = item.optional === undefined || typeof item.optional === 'boolean';
+    const optionalEvidenceValid = item.optional !== true ||
+      hasPathSpecificOptionalIntent(item.path, quote);
 
-    if (evidenceFound && actionAllowed && optionalValid) {
+    if (evidenceFound && actionAllowed && optionalValid && optionalEvidenceValid) {
       approved.push({
         path: item.path,
         action: item.action,
@@ -232,7 +407,9 @@ export function validatePlan(plan, instruction, parsedFiles, baseline, workdir) 
           ? 'Evidence quote not found in task prompt or extracted project files.'
           : !optionalValid
             ? 'Optional flag must be a boolean when supplied.'
-            : 'Action is not explicitly authorized for this path.',
+            : !optionalEvidenceValid
+              ? 'Optional deliverable lacks nearby, path-specific evidence that omission is permitted.'
+              : 'Action is not explicitly authorized for this path.',
       });
     }
   }

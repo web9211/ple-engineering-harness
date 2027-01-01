@@ -25,8 +25,13 @@ const plan = {
       force: { file: 'loads.csv', row: 2, column: 2, unit: 'kN' },
       area: { file: 'loads.csv', row: 2, column: 3, unit: 'mm2' },
     },
-    reported: { file: 'out.csv', row: 2, column: 2, unit: 'MPa', tolerance_pct: 1 },
-    limit: { operator: 'max', value: 250000000, evidence: 'shall not exceed 250 MPa' },
+    reported: { file: 'out.csv', row: 2, column: 2, unit: 'MPa' },
+    limit: {
+      operator: 'max',
+      value: 250,
+      unit: 'MPa',
+      evidence: 'shall not exceed 250 MPa',
+    },
   }],
 };
 
@@ -63,12 +68,20 @@ test('requires the reported value to come from an approved deliverable', async (
 
 test('supports between limits without an irrelevant scalar value', async () => {
   const bounded = structuredClone(plan);
-  bounded.checks[0].limit = { operator: 'between', range: [50000000, 150000000], evidence: 'shall not exceed 250 MPa' };
+  const boundedInstruction =
+    'The calculated axial stress shall be between 50 MPa and 150 MPa.';
+  const boundedParsedFiles = [{ path: 'spec.txt', text: boundedInstruction }];
+  bounded.checks[0].limit = {
+    operator: 'between',
+    range: [50, 150],
+    unit: 'MPa',
+    evidence: 'between 50 MPa and 150 MPa',
+  };
   const result = await runPhysicsChecks(
     fakeSession({
       'loads.csv': 'id,force_kN,area_mm2\nA,100,1000\n',
       'out.csv': 'id,stress_MPa\nA,100\n',
-    }), config, instruction, parsedFiles,
+    }), config, boundedInstruction, boundedParsedFiles,
     [{ path: 'out.csv', action: 'create' }],
     { map: new Map([['loads.csv', {}], ['spec.txt', {}]]) },
     bounded,

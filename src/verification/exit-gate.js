@@ -141,7 +141,7 @@ async function runPass3(ctx) {
   const outputs = await readOutputs(ctx.session, ctx.allowedEntries, ctx.config, ctx.discovery.ocrBudget);
   const warnings = [];
   for (const output of outputs) warnings.push(...inspectTextForEngineeringWarnings(output.text).map((w) => `${output.path}: ${w}`));
-  const needsNumericalVerification = /stress|factor of safety|safety factor|voltage drop|flow rate|flow rate|pressure drop|load combination|beam stress|yield strength|deflection limit|torque limit/i.test(ctx.session.task.instruction);
+  const needsNumericalVerification = /stress|factor of safety|safety factor|voltage drop|flow rate|pressure drop|load combination|yield strength|deflection limit|torque limit|buckling|bearing (?:stress|capacity|pressure)|thermal limit|temperature limit|head loss|pump head|displacement limit|vibration limit|strain limit|fatigue (?:life|limit|strength)|weld (?:strength|stress)|power limit|current limit/i.test(ctx.session.task.instruction);
   if (physics.status === 'not_provided' && needsNumericalVerification) {
     warnings.push('No independent numerical back-calculation plan was supplied for a task with explicit engineering calculation constraints; numerical consistency remains unverified.');
   }
@@ -221,11 +221,20 @@ async function reviewDeliverables(ctx) {
   if (!parsed || !['PASS', 'FAIL', 'UNSURE'].includes(parsed.status)) {
     return { status: 'UNSURE', issues: ['Reviewer response was not valid structured JSON.'], evidence: [], completeness: [], raw: response.message?.content || '' };
   }
+  const issues = normalizeReviewEntries(parsed.issues, 20);
+  const evidence = normalizeReviewEntries(parsed.evidence, 20);
+  const completeness = normalizeReviewEntries(parsed.completeness, 30);
+
+  // A reviewer cannot approve while reporting unresolved findings.
+  const status = parsed.status === 'PASS' && (issues.length || completeness.length)
+    ? 'UNSURE'
+    : parsed.status;
+
   return {
-    status: parsed.status,
-    issues: normalizeReviewEntries(parsed.issues, 20),
-    evidence: normalizeReviewEntries(parsed.evidence, 20),
-    completeness: normalizeReviewEntries(parsed.completeness, 30),
+    status,
+    issues,
+    evidence,
+    completeness,
   };
 }
 
@@ -278,7 +287,9 @@ export async function runExitGate(ctx) {
   reports.push(pass5);
 
   const hardClear = pass5.issues.length === 0;
-  const reviewClear = review.status === 'PASS';
+  const reviewClear = review.status === 'PASS' &&
+    (review.issues?.length || 0) === 0 &&
+    (review.completeness?.length || 0) === 0;
   const verified = hardClear && reviewClear;
   let token;
   if (verified) token = 'VERIFICATION_PASSED: ALL_CHECKS_CLEAR';

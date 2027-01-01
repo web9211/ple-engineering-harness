@@ -208,6 +208,7 @@ async function parseDxf(buffer) {
     `DXF entities: ${entities.length}`,
     `Layers: ${layers.join(', ') || 'none detected'}`,
     ...entities.slice(0, 250).map((entity, index) => `${index + 1}. ${entity.type || 'ENTITY'} layer=${entity.layer || ''} ${JSON.stringify(entity).slice(0, 500)}`),
+    ...(entities.length > 250 ? [`[TRUNCATED: showing 250 of ${entities.length} DXF entities]`] : []),
   ].join('\n');
 }
 
@@ -233,6 +234,7 @@ async function parseIfc(buffer) {
         lines.push(`#${id} ${JSON.stringify(line).slice(0, 350)}`);
       }
     }
+    if (count > 180) lines.push(`[TRUNCATED: showing 180 of ${count} IFC entities]`);
     return lines.join('\n');
   } finally {
     if (modelID != null) api.CloseModel(modelID);
@@ -250,6 +252,7 @@ async function parseStep(buffer) {
     `STEP parse: ${parsed ? 'success' : 'no result'}`,
     `Meshes: ${meshes.length}`,
     ...meshes.slice(0, 100).map((mesh, i) => `${i + 1}. ${mesh.name || 'unnamed'} vertices=${mesh.attributes?.position?.array?.length ?? 'unknown'}`),
+    ...(meshes.length > 100 ? [`[TRUNCATED: showing 100 of ${meshes.length} STEP meshes]`] : []),
   ].join('\n');
 }
 
@@ -393,6 +396,7 @@ export async function extractFileContent(path, buffer, { maxChars = 12000, enabl
     const printable = buffer.toString('latin1').replace(/[^\x20-\x7e\r\n\t]/g, ' ');
     output.text = `[Parser error: ${error.message}]\n[Printable preview]\n${printable.slice(0, 1500)}`;
   }
+  output.extraction_truncated = output.extraction_truncated || /\[TRUNCATED:/.test(output.text);
   const clipped = clip(output.text, maxChars);
   output.text = clipped.text;
   output.truncated = Boolean(clipped.truncated || output.extraction_truncated);

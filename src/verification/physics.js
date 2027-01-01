@@ -35,17 +35,17 @@ async function readReference(session, ref, cache) {
     if (!sheet) throw new Error(`Sheet not found in ${ref.file}: ${ref.sheet}`);
     const cell = sheet[String(ref.cell || '').toUpperCase()];
     if (!cell) throw new Error(`Cell ${ref.cell} is missing in ${ref.file}`);
-    return Number(cell.v);
+    return cell.v;
   }
   if (ext === 'csv' || ext === 'tsv') {
     const rows = parseCsv(buffer.toString('utf8'), ext === 'tsv' ? '\t' : ',');
     const row = Math.max(0, Number(ref.row || 1) - 1);
     const column = colLettersToIndex(ref.column ?? 1);
-    return Number(rows[row]?.[column]);
+    return rows[row]?.[column];
   }
   if (ext === 'json') {
     const value = JSON.parse(buffer.toString('utf8'));
-    return Number(jsonPointer(value, ref.pointer ?? ''));
+    return jsonPointer(value, ref.pointer ?? '');
   }
   throw new Error(`Reference selector not supported for ${ext}; use xlsx, csv, or json.`);
 }
@@ -67,6 +67,11 @@ function unitScale(unit, table, label) {
 }
 
 function numeric(value, name) {
+  if (value === null || value === undefined ||
+      (typeof value === 'string' && value.trim() === '') ||
+      (typeof value !== 'number' && typeof value !== 'string')) {
+    throw new Error(`${name} is missing or is not a valid numeric value in the actual deliverable`);
+  }
   const number = Number(value);
   if (!Number.isFinite(number)) throw new Error(`${name} is not a finite number in the actual deliverable`);
   return number;
@@ -140,11 +145,113 @@ function convertReported(check, raw) {
   throw new Error('Unsupported equation output');
 }
 
+function convertLimitValue(check, value, unit) {
+  const declaredUnit = String(unit ?? '').trim().toLowerCase();
+  if (!declaredUnit) throw new Error('Every engineering limit must declare its unit');
+
+  switch (check.equation) {
+    case 'axial_stress':
+      return numeric(value, 'limit') * unitScale(unit, STRESS_TO_PA, 'stress');
+    case 'factor_of_safety':
+      if (!['1', 'dimensionless', 'ratio'].includes(declaredUnit)) {
+        throw new Error('Factor-of-safety limit unit must be 1, dimensionless, or ratio');
+      }
+      return numeric(value, 'limit');
+    case 'dc_voltage_drop':
+    case 'three_phase_voltage_drop':
+      if (!['%', 'percent'].includes(declaredUnit)) {
+        throw new Error('Voltage-drop limits must use percent (%) because the independent result is compared as a percentage');
+      }
+      return numeric(value, 'limit');
+    case 'flow_rate':
+      return numeric(value, 'limit') * unitScale(unit, FLOW_TO_M3S, 'flow');
+    default:
+      throw new Error('Limits are unsupported for equation: ' + check.equation);
+  }
+}
+
 function evidencePresent(evidence, instruction, parsedFiles) {
   const quote = String(evidence || '').replace(/\s+/g, ' ').trim().toLowerCase();
   if (quote.length < 12) return false;
   const corpus = [instruction, ...parsedFiles.map((file) => file.text || '')].join('\n').replace(/\s+/g, ' ').toLowerCase();
   return corpus.includes(quote);
+}
+
+function limitEvidenceMatches(limit, instruction, parsedFiles) {
+  if (!evidencePresent(limit.evidence, instruction, parsedFiles)) return false;
+
+  const quote = String(limit.evidence).replace(/\s+/g, ' ').toLowerCase();
+  const isBetween = limit.operator === 'between';
+  const values = isBetween ? limit.range : [limit.value];
+
+  if (!Array.isArray(values) || values.length !== (isBetween ? 2 : 1)) return false;
+
+  const unit = String(limit.unit ?? '').trim().toLowerCase();
+  if (!unit) return false;
+
+  const aliases = {
+    '%': ['%', 'percent', 'percentage'],
+    percent: ['%', 'percent', 'percentage'],
+    percentage: ['%', 'percent', 'percentage'],
+    pa: ['pa', 'pascal', 'pascals'],
+    kpa: ['kpa'],
+    mpa: ['mpa'],
+    gpa: ['gpa'],
+    psi: ['psi'],
+    ksi: ['ksi'],
+    'm3/s': ['m3/s', 'm^3/s'],
+    'm^3/s': ['m3/s', 'm^3/s'],
+    'l/s': ['l/s', 'litre per second', 'liter per second'],
+    'l/min': ['l/min', 'litre per minute', 'liter per minute'],
+    'm3/h': ['m3/h', 'm^3/h'],
+    'm^3/h': ['m3/h', 'm^3/h'],
+    '1': ['dimensionless', 'ratio'],
+    dimensionless: ['dimensionless', 'ratio'],
+    ratio: ['dimensionless', 'ratio']
+  };
+
+  const acceptedUnits = aliases[unit] || [unit];
+
+  function valueHasAdjacentUnit(value) {
+    if (value === null || value === undefined || String(value).trim() === '') return false;
+    const target = Number(value);
+    if (!Number.isFinite(target)) return false;
+
+    const matches = quote.matchAll(/[-+]?(?:\d+\.?\d*|\.\d+)/g);
+
+    for (const match of matches) {
+      if (Number(match[0]) !== target) continue;
+
+      const suffix = quote.slice(match.index + match[0].length).trimStart();
+
+      for (const alias of acceptedUnits) {
+        if (!suffix.startsWith(alias)) continue;
+        const next = suffix.slice(alias.length, alias.length + 1);
+
+        if (!/[a-z0-9]/i.test(next)) return true;
+      }
+    }
+
+    return false;
+  }
+
+  for (const value of values) {
+    if (!valueHasAdjacentUnit(value)) return false;
+  }
+
+  if (limit.operator === 'max') {
+    return /\b(?:maximum|max|at most|no more than|not exceed|shall not exceed|must not exceed|does not exceed|less than|below|up to)\b|<=|≤|</i.test(quote);
+  }
+
+  if (limit.operator === 'min') {
+    return /\b(?:minimum|min|at least|no less than|not below|greater than|above)\b|>=|≥|>/i.test(quote);
+  }
+
+  if (isBetween) {
+    return /\b(?:between|from|range|ranging)\b/i.test(quote);
+  }
+
+  return false;
 }
 
 function normalizeReferencePath(value, workdir) {
@@ -191,31 +298,59 @@ export async function runPhysicsChecks(session, config, instruction, parsedFiles
       if ((check.equation === 'dc_voltage_drop' || check.equation === 'three_phase_voltage_drop') && String(check.reported?.unit || '').toLowerCase() === 'v') {
         computedForCompare = computed.display.V;
       }
-      const tolerancePct = Math.max(0, Math.min(25, Number(check.reported?.tolerance_pct ?? 2)));
-      const tolerance = Math.max(Math.abs(computedForCompare) * tolerancePct / 100, 1e-9);
+      const toleranceRaw = check.reported?.tolerance_pct ?? 0;
+      const tolerancePct = Number(toleranceRaw);
+      if (!Number.isFinite(tolerancePct) || tolerancePct < 0 || tolerancePct > 2) {
+        throw new Error('Reported numerical tolerance must be between 0 and 2 percent; broader tolerances require an independently justified verification method.');
+      }
+
+      if (tolerancePct > 0) {
+        const toleranceEvidence = String(check.reported?.tolerance_evidence ?? '');
+        if (!evidencePresent(toleranceEvidence, instruction, parsedFiles)) {
+          throw new Error('A nonzero numerical tolerance requires an exact task or specification evidence quote.');
+        }
+
+        const toleranceTokens = toleranceEvidence.toLowerCase().match(/[-+]?(?:\d+\.?\d*|\.\d+)|%|percent|percentage/g) || [];
+        let toleranceBoundToPercent = false;
+
+        for (let i = 0; i < toleranceTokens.length - 1; i++) {
+          if (
+            Number(toleranceTokens[i]) === tolerancePct &&
+            ['%', 'percent', 'percentage'].includes(toleranceTokens[i + 1])
+          ) {
+            toleranceBoundToPercent = true;
+            break;
+          }
+        }
+
+        if (!toleranceBoundToPercent) {
+          throw new Error('Tolerance evidence must explicitly bind the declared numerical tolerance to its percent unit.');
+        }
+      }
+      const tolerance = tolerancePct === 0 ? 0 : Math.max(Math.abs(computedForCompare) * tolerancePct / 100, 1e-9);
       const difference = Math.abs(computedForCompare - reported);
       const matches = difference <= tolerance;
       if (!matches) issues.push(`${check.id || check.equation}: back-calculation mismatch (computed ${computedForCompare} ${check.reported?.unit || computed.baseUnit}, deliverable ${reportedRaw}).`);
 
       let limitResult = 'not_declared';
       if (check.limit) {
-        if (!evidencePresent(check.limit.evidence, instruction, parsedFiles)) {
+        if (!limitEvidenceMatches(check.limit, instruction, parsedFiles)) {
           limitResult = 'unverified_evidence';
           issues.push(`${check.id || check.equation}: limit not enforced because its evidence quote was not found in the task sources.`);
         } else {
           const compared = computed.baseValue;
           if (check.limit.operator === 'max') {
-            const limitValue = numeric(check.limit.value, 'limit');
-            limitResult = compared <= limitValue ? 'pass' : 'fail';
-          } else if (check.limit.operator === 'min') {
-            const limitValue = numeric(check.limit.value, 'limit');
-            limitResult = compared >= limitValue ? 'pass' : 'fail';
-          } else if (check.limit.operator === 'between' && Array.isArray(check.limit.range) && check.limit.range.length === 2) {
-            const lower = numeric(check.limit.range[0], 'lower limit');
-            const upper = numeric(check.limit.range[1], 'upper limit');
-            if (lower > upper) throw new Error('Between-limit lower bound exceeds upper bound');
-            limitResult = compared >= lower && compared <= upper ? 'pass' : 'fail';
-          } else throw new Error('Limit operator must be max, min, or between with a two-value range');
+        const limitValue = convertLimitValue(check, check.limit.value, check.limit.unit);
+        limitResult = compared <= limitValue ? 'pass' : 'fail';
+      } else if (check.limit.operator === 'min') {
+        const limitValue = convertLimitValue(check, check.limit.value, check.limit.unit);
+        limitResult = compared >= limitValue ? 'pass' : 'fail';
+      } else if (check.limit.operator === 'between' && Array.isArray(check.limit.range) && check.limit.range.length === 2) {
+        const lower = convertLimitValue(check, check.limit.range[0], check.limit.unit);
+        const upper = convertLimitValue(check, check.limit.range[1], check.limit.unit);
+        if (lower > upper) throw new Error('Between-limit lower bound exceeds upper bound');
+        limitResult = compared >= lower && compared <= upper ? 'pass' : 'fail';
+      } else throw new Error('Limit operator must be max, min, or between with a two-value range');
           if (limitResult === 'fail') issues.push(`${check.id || check.equation}: computed value ${compared} violates task-sourced ${check.limit.operator} limit.`);
         }
       }

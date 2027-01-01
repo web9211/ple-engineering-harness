@@ -1,6 +1,7 @@
 import { assertNoSymlinkInWritePath } from '../workspace/path-safety.js';
 import { PLAN_TOOL } from './prompt.js';
 import { log } from '../utils/log.js';
+import { validateMcpArguments } from '../mcp/policy.js';
 
 const PLAN_TOOL_DESCRIPTION = 'Add or update a deliverable authorization. Quote evidence from the exact task instruction or extracted source content.';
 const PLAN_TOOL_SCHEMA = {
@@ -21,6 +22,34 @@ const PLAN_TOOL_SCHEMA = {
       required: ['path', 'action', 'evidence'],
     } },
     source_of_truth: { type: 'array', items: { type: 'string' } },
+    mcp_tools: {
+      type: 'array',
+      items: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          name: { type: 'string' },
+          evidence: { type: 'string' },
+          effect: { type: 'string', enum: ['read', 'write', 'external'] },
+          effect_evidence: { type: 'string' },
+          argument_policy: {
+            type: 'array',
+            items: {
+              type: 'object',
+              additionalProperties: false,
+              properties: {
+                path: { type: 'string' },
+                mode: { type: 'string', enum: ['literal'] },
+                values: { type: 'array', items: {} },
+                evidence: { type: 'string' },
+              },
+              required: ['path', 'mode', 'values', 'evidence'],
+            },
+          },
+        },
+        required: ['name', 'evidence', 'effect', 'effect_evidence', 'argument_policy'],
+      },
+    },
     risks: { type: 'array', items: { type: 'string' } },
   },
   required: ['summary', 'deliverables', 'source_of_truth', 'risks'],
@@ -191,7 +220,8 @@ export async function executeTool(name, args, context) {
     const result = await session.exec(args.command, timeout);
     const guard = await context.runGuard();
     if (guard.unauthorized.length) {
-      return { ...result, workspace_guard: guard, notice: 'Unauthorized workspace changes were detected. No task-content backup is retained, so they were not automatically restored. Do not recreate source values from memory; recover only from an authoritative untouched copy, otherwise stop and report the task as unverified.' };
+      const error = 'Unauthorized workspace changes were detected after the exec command. The command is not considered successful. No task-content backup is retained, so changes were not automatically restored. Do not recreate source values from memory; recover only from an authoritative untouched copy, otherwise stop and report the task as unverified.';
+      return { ...result, ok: false, error, workspace_guard: guard, notice: error };
     }
     return result;
   }
@@ -241,6 +271,10 @@ export async function executeTool(name, args, context) {
   }
   if (name.startsWith('mcp__')) {
     if (!mcpBridge) throw new Error('No task MCP bridge is available');
+    const definition = mcpBridge.listToolDefinitions()
+      .find((item) => item?.function?.name === name);
+    const policy = context.allowedMcpPolicies?.get(name);
+    validateMcpArguments(name, args, policy, definition);
     const result = await mcpBridge.call(name, args);
     let guard;
     try {
@@ -252,10 +286,14 @@ export async function executeTool(name, args, context) {
         workspace_guard_error: error.message,
       };
     }
+    const unauthorized = guard?.unauthorized?.length > 0;
     return {
-      ok: result?.ok !== false && result?.isError !== true,
+      ok: result?.ok !== false && result?.isError !== true && !unauthorized,
       result,
       workspace_guard: guard,
+      ...(unauthorized ? {
+        error: 'Unauthorized workspace changes were detected after the MCP call. The operation is not considered successful. Do not recreate source values from memory; recover only from an authoritative untouched copy, otherwise stop and report the task as unverified.',
+      } : {}),
     };
   }
   log.warn('Unknown model tool requested', { name });

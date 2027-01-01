@@ -93,6 +93,24 @@ test('task plans preserve explicitly optional deliverables and default others to
   );
 });
 
+test('a required deliverable cannot inherit optional status from a different deliverable', () => {
+  const evidence = 'The contractor shall deliver a final report and may optionally include a reconciliation log.';
+  const result = validatePlan({
+    deliverables: [
+      { path: 'final-report.txt', action: 'create', evidence, optional: true },
+      { path: 'reconciliation-log.json', action: 'create', evidence, optional: true },
+    ],
+  }, evidence, [], { map: new Map() }, '/app');
+
+  assert.deepEqual(
+    result.approved.map((item) => [item.path, item.optional]),
+    [['reconciliation-log.json', true]],
+  );
+  assert.equal(result.rejected.length, 1);
+  assert.equal(result.rejected[0].path, 'final-report.txt');
+  assert.match(result.rejected[0].reason, /path-specific evidence/i);
+});
+
 test('baseline is held in memory and does not create or read a workspace backup file', async () => {
   let command = '';
   const session = {
@@ -320,6 +338,19 @@ test('task plan rejects an explicitly prohibited modification', () => {
   const result = validatePlan({
     deliverables: [{ path: 'report.txt', action: 'modify', evidence }],
   }, 'Do not modify report.txt.', [
+    { path: 'spec.txt', text: evidence },
+  ], baseline, '/app');
+
+  assert.equal(result.approved.length, 0);
+  assert.equal(result.rejected.length, 1);
+});
+
+test('task plan rejects modification when the same instruction explicitly prohibits it', () => {
+  const baseline = { map: new Map([['report.txt', { hash: hashA, size: 20, kind: 'file' }]]) };
+  const evidence = 'The report.txt contains the approved calculation summary.';
+  const result = validatePlan({
+    deliverables: [{ path: 'report.txt', action: 'modify', evidence }],
+  }, 'Modify report.txt as requested. Do not modify report.txt.', [
     { path: 'spec.txt', text: evidence },
   ], baseline, '/app');
 

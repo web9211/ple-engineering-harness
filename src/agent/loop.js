@@ -40,6 +40,8 @@ export class AgentLoop {
     this.baseline = baseline;
     this.mcpBridge = mcpBridge;
     this.allowedEntries = [];
+    this.allowedMcpTools = new Set();
+    this.allowedMcpPolicies = new Map();
     this.physicsCheckPlan = null;
     const mcpToolDefinitions = mcpBridge?.listToolDefinitions() || [];
     this.tools = buildTools(mcpToolDefinitions);
@@ -64,17 +66,94 @@ export class AgentLoop {
 
   registerPlan = (plan) => {
     const validation = validatePlan(plan, this.session.task.instruction, this.discovery.parsedFiles, this.baseline, this.session.workdir);
-    const existing = new Map(this.allowedEntries.map((item) => [item.path, item]));
-    for (const item of validation.approved) existing.set(item.path, item);
-    this.allowedEntries = [...existing.values()];
-    this.planAccepted = this.allowedEntries.length > 0;
+    // Each submitted plan replaces the previous authorization set.
+    // Omitted or rejected paths must not retain stale permissions.
+    this.allowedEntries = validation.approved;
+    const corpus = [
+      this.session.task.instruction,
+      ...this.discovery.parsedFiles.map((item) => item.text || ''),
+    ].join('\n').normalize('NFKC').replace(/\s+/g, ' ').trim().toLowerCase();
+
+    const available = new Set(
+      (this.mcpBridge?.listToolDefinitions() || [])
+        .map((tool) => tool.function?.name)
+        .filter((name) => typeof name === 'string')
+    );
+    const approvedMcp = [];
+    const rejectedMcp = [];
+    const seenMcp = new Set();
+
+    for (const item of Array.isArray(plan.mcp_tools) ? plan.mcp_tools : []) {
+      const name = typeof item?.name === 'string' ? item.name.trim() : '';
+      const evidence = typeof item?.evidence === 'string'
+        ? item.evidence.normalize('NFKC').replace(/\s+/g, ' ').trim().toLowerCase()
+        : '';
+      const effect = item?.effect;
+      const effectEvidence = typeof item?.effect_evidence === 'string'
+        ? item.effect_evidence.normalize('NFKC').replace(/\s+/g, ' ').trim().toLowerCase()
+        : '';
+      const rules = item?.argument_policy;
+      let reason = '';
+
+      if (!name || !name.startsWith('mcp__') || !available.has(name)) {
+        reason = 'Exact exposed MCP tool name required.';
+      } else if (seenMcp.has(name)) {
+        reason = 'Duplicate tool authorization.';
+      } else if (evidence.length < 12 || !corpus.includes(evidence)) {
+        reason = 'Tool authorization evidence quote not found in task or extracted sources.';
+      } else if (!['read', 'write', 'external'].includes(effect) ||
+          effectEvidence.length < 12 || !corpus.includes(effectEvidence)) {
+        reason = 'MCP effect classification requires source-backed evidence.';
+      } else if (!Array.isArray(rules) || rules.length > 100) {
+        reason = 'MCP argument policy must be an array of at most 100 literal rules.';
+      }
+
+      const acceptedRules = [];
+      const seenPaths = new Set();
+      if (!reason) {
+        for (const rule of rules) {
+          const path = typeof rule?.path === 'string' ? rule.path : '';
+          const ruleEvidence = typeof rule?.evidence === 'string'
+            ? rule.evidence.normalize('NFKC').replace(/\s+/g, ' ').trim().toLowerCase()
+            : '';
+          const values = rule?.values;
+          if (!path.startsWith('/') || seenPaths.has(path) || rule?.mode !== 'literal' ||
+              !Array.isArray(values) || values.length < 1 || values.length > 20 ||
+              values.some((value) => !['string', 'number', 'boolean'].includes(typeof value) ||
+                (typeof value === 'number' && !Number.isFinite(value))) ||
+              ruleEvidence.length < 12 || !corpus.includes(ruleEvidence) ||
+              values.some((value) => !ruleEvidence.includes(String(value).toLowerCase()))) {
+            reason = 'MCP argument rule must bind a unique path to source-evidenced literal values.';
+            break;
+          }
+          seenPaths.add(path);
+          acceptedRules.push({
+            path, mode: 'literal', values: [...values], evidence: ruleEvidence.slice(0, 500),
+          });
+        }
+      }
+
+      if (reason) rejectedMcp.push({ name, reason });
+      else {
+        seenMcp.add(name);
+        approvedMcp.push({
+          name, evidence: evidence.slice(0, 500), effect,
+          effect_evidence: effectEvidence.slice(0, 500),
+          argument_policy: acceptedRules,
+        });
+      }
+    }
+
+    this.allowedMcpPolicies = new Map(approvedMcp.map((item) => [item.name, item]));
+    this.allowedMcpTools = new Set(this.allowedMcpPolicies.keys());
+    this.planAccepted = this.allowedEntries.length > 0 || this.allowedMcpTools.size > 0;
     this.planSummary = String(plan.summary || this.planSummary).slice(0, 2000);
     log.info('Task plan processed', {
       approved: validation.approved.length,
       rejected: validation.rejected.length,
       rejected_items: validation.rejected.slice(0, 10).map(({ path, action, reason }) => ({ path, action, reason })),
     });
-    return { ok: this.planAccepted, approved: validation.approved, rejected: validation.rejected, active_allowed_count: this.allowedEntries.length };
+    return { ok: this.planAccepted, approved: validation.approved, rejected: validation.rejected, approved_mcp_tools: approvedMcp, rejected_mcp_tools: rejectedMcp, active_allowed_count: this.allowedEntries.length, active_allowed_mcp_count: this.allowedMcpTools.size };
   };
 
   setPhysicsPlan = (content) => {
@@ -136,6 +215,9 @@ export class AgentLoop {
               || typeof name !== 'string' || !name.trim()) {
             throw new Error('Tool call has an invalid function name or definition');
           }
+          if (name.startsWith('mcp__') && !this.allowedMcpTools.has(name)) {
+            throw new Error('MCP call blocked: exact tool was not authorized by the accepted task plan with source evidence.');
+          }
           if (allowPlanOnly && !this.planningTools.some((tool) => tool.function?.name === name)) {
             throw new Error('Tool is not available during the planning phase');
           }
@@ -146,6 +228,7 @@ export class AgentLoop {
               session: this.session,
               mcpBridge: this.mcpBridge,
               allowedEntries: this.allowedEntries,
+              allowedMcpPolicies: this.allowedMcpPolicies,
               registerPlan: this.registerPlan,
               runGuard: this.runGuard.bind(this),
               parseFile: this.parseFile.bind(this),
