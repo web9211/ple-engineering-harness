@@ -169,6 +169,18 @@ function newFileNameMatchesEvidence(path, evidence) {
   return nameTokens.length > 0 && nameTokens.some((token) => evidenceTokens.has(token));
 }
 
+function hasPathSpecificModifyIntent(instruction, path) {
+  return String(instruction || '')
+    .split(/[\n!?;]+|\.\s+/)
+    .some((clause) => {
+      if (!containsExactPath(normalizeEvidenceText(clause), path)) return false;
+      const verbs = '\\b(modify|edit|update|revise|overwrite|replace|amend|change)\\b';
+      if (!new RegExp(verbs, 'i').test(clause)) return false;
+      const negation = '\\b(?:do not|don\\x27t|must not|never)\\s+(?:modify|edit|update|revise|overwrite|replace|amend|change)\\b';
+      return !new RegExp(negation, 'i').test(clause);
+    });
+}
+
 function hasPathSpecificDeleteIntent(instruction, path) {
   return String(instruction || '')
     .split(/[\n!?;]+|\.\s+/)
@@ -188,14 +200,14 @@ export function validatePlan(plan, instruction, parsedFiles, baseline, workdir) 
   for (const item of normalized) {
     const quote = normalizeEvidenceText(item.evidence);
     const evidenceFound = quote.length >= 12 && normalizedCorpus.includes(quote.toLowerCase());
-    const pathWasNamed = containsExactPath(sourceCorpus, item.path);
+    const pathWasNamed = containsExactPath(instruction, item.path);
     const existingMeta = baseline.map.get(item.path);
     const existed = Boolean(existingMeta);
 
     const actionAllowed = item.action === 'create'
       ? !existed && newFileNameMatchesEvidence(item.path, quote)
       : item.action === 'modify'
-        ? existed && existingMeta?.kind !== 'symlink' && pathWasNamed
+        ? existed && existingMeta?.kind !== 'symlink' && hasPathSpecificModifyIntent(instruction, item.path)
         : existed && pathWasNamed && hasPathSpecificDeleteIntent(instruction, item.path);
 
     const optionalValid = item.optional === undefined || typeof item.optional === 'boolean';

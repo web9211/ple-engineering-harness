@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { discoverWorkspace, mtimeToEpochMs } from '../src/workspace/discovery.js';
+import { discoverWorkspace, mtimeToEpochMs, readTaskFile } from '../src/workspace/discovery.js';
 
 test('mtimeToEpochMs supports GNU stat nanosecond timestamps with timezone offsets', () => {
   const value = '2026-12-25 10:00:00.123456789 +0530';
@@ -154,4 +154,21 @@ test('workspace discovery keeps revision candidates ahead of ordinary files unde
   assert.equal(reads[0], 'drawing_final.txt');
   assert.equal(reads.includes('ordinary.txt'), false);
   assert.equal(result.discovery.skipped_by_file_limit, 2);
+});
+
+
+test('readTaskFile preserves parser extraction truncation separately from transport truncation', async () => {
+  const source = 'A'.repeat(5000);
+  const result = await readTaskFile({
+    async readFile() {
+      return { buffer: Buffer.from(source), size: source.length, truncated: false };
+    },
+  }, 'report.txt', {
+    maxFileContextChars: 1000,
+    enableOcr: false,
+  });
+
+  assert.equal(result.transportTruncated, false);
+  assert.equal(result.extractionTruncated, true);
+  assert.equal(result.truncated, true);
 });

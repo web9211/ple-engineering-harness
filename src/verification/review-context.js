@@ -23,7 +23,10 @@ export function buildReviewContext({ parsedFiles = [], revisionSources = [], par
       ? `Could not re-read this revision source: ${source.readError}`
       : String(source.text || '[No text extracted]');
     if (source.parseError) body += `\nPARSER_WARNING: ${source.parseError}`;
-    if (source.truncated) body += '\nREAD_WARNING: Source exceeded the protocol read limit; the full source was not available.';
+    if (source.transportTruncated) body += '\nREAD_WARNING: Source exceeded the protocol read limit; the full source was not available.';
+    if (source.extractionTruncated || (!Object.hasOwn(source, 'transportTruncated') && source.truncated)) {
+      body += '\nEXTRACTION_WARNING: Parser limits clipped this source; the full source was not available to the reviewer.';
+    }
     appendClipped(parts, `LATEST REVISION SOURCE — ${source.path} (re-read from disk)`, body, budget);
     if (budget.remaining <= 0) break;
   }

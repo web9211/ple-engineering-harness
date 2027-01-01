@@ -99,7 +99,11 @@ async function runPass2(ctx, outputs) {
   const warnings = [];
   for (const output of outputs) {
     if (output.missing) continue;
-    if (output.truncated) issues.push(`${output.path}: file exceeds the evaluator's 10 MB read limit; full-file validation is unavailable.`);
+    if (output.transportTruncated) {
+      issues.push(`${output.path}: file exceeds the evaluator's 10 MB read limit; full-file validation is unavailable.`);
+    } else if (output.extractionTruncated || output.truncated) {
+      issues.push(`${output.path}: parser extraction limits prevented full-file validation; inspect the complete deliverable before sign-off.`);
+    }
     if (output.parseError) {
       // A parser not supporting a binary format is a warning; malformed text formats are hard failures.
       const ext = output.path.toLowerCase().split('.').pop();
@@ -119,8 +123,14 @@ async function runPass2(ctx, outputs) {
   for (const file of ctx.discovery.revisionFiles.slice(0, 12)) {
     try {
       const latest = await readTaskFile(ctx.session, file.path, ctx.config, ctx.discovery.ocrBudget);
-      revisionAudit.push({ path: file.path, text: latest.text.slice(0, 9000), truncated: latest.truncated });
-      if (latest.truncated) warnings.push(`Revision source ${file.path} exceeds the 10 MB read limit; the complete source could not be audited.`);
+      revisionAudit.push({
+        path: file.path,
+        text: latest.text.slice(0, 9000),
+        transportTruncated: latest.transportTruncated,
+        extractionTruncated: latest.extractionTruncated,
+      });
+      if (latest.transportTruncated) warnings.push(`Revision source ${file.path} exceeds the 10 MB read limit; the complete source could not be audited.`);
+      else if (latest.extractionTruncated) warnings.push(`Revision source ${file.path} was only partially extracted; the complete source could not be audited.`);
     } catch (error) { warnings.push(`Could not re-read revision candidate ${file.path}: ${error.message}`); }
   }
   return { pass: 2, name: 'Syntax & Formula Scan', issues: [...new Set(issues)], warnings, revisionAudit };
@@ -174,7 +184,8 @@ async function reviewDeliverables(ctx) {
         path: candidate.path,
         text: latest.text,
         parseError: latest.parseError,
-        truncated: latest.truncated,
+        transportTruncated: latest.transportTruncated,
+        extractionTruncated: latest.extractionTruncated,
       });
     } catch (error) {
       latestRevisionSources.push({ path: candidate.path, readError: error.message });

@@ -271,11 +271,41 @@ test('task plan permits deletion when the exact path and delete intent are toget
   assert.equal(result.rejected.length, 0);
 });
 
+test('task plan does not authorize modification from a source-file path mention alone', () => {
+  const baseline = { map: new Map([['report.txt', { hash: hashA, size: 20, kind: 'file' }]]) };
+  const evidence = 'The report.txt contains the approved calculation summary.';
+  const result = validatePlan({
+    deliverables: [{
+      path: 'report.txt',
+      action: 'modify',
+      evidence,
+    }],
+  }, 'Please deliver a final calculation report.', [
+    { path: 'spec.txt', text: evidence },
+  ], baseline, '/app');
+
+  assert.equal(result.approved.length, 0);
+  assert.equal(result.rejected.length, 1);
+});
+
+test('task plan rejects an explicitly prohibited modification', () => {
+  const baseline = { map: new Map([['report.txt', { hash: hashA, size: 20, kind: 'file' }]]) };
+  const evidence = 'The report.txt contains the approved calculation summary.';
+  const result = validatePlan({
+    deliverables: [{ path: 'report.txt', action: 'modify', evidence }],
+  }, 'Do not modify report.txt.', [
+    { path: 'spec.txt', text: evidence },
+  ], baseline, '/app');
+
+  assert.equal(result.approved.length, 0);
+  assert.equal(result.rejected.length, 1);
+});
+
 test('task plans normalize Markdown evidence and ignore filename extensions', () => {
   const baseline = { map: new Map([['output/solution.py', { hash: hashA, size: 12, kind: 'file' }]]) };
-  const instruction = 'Expected output: **One self-contained Python script** at `output/solution.py` that builds the model with ifcopenshell. The final report must be saved as report.xlsx.';
+  const instruction = 'Update **output/solution.py** to be one self-contained Python script that builds the model with ifcopenshell. The final report must be saved as report.xlsx.';
   const result = validatePlan({ deliverables: [
-    { path: 'output/solution.py', action: 'modify', evidence: 'One self-contained Python script at output/solution.py that builds the model with ifcopenshell.' },
+    { path: 'output/solution.py', action: 'modify', evidence: 'one self-contained Python script that builds the model with ifcopenshell' },
     { path: 'unrelated.xlsx', action: 'create', evidence: 'The final report must be saved as report.xlsx.' },
   ] }, instruction, [], baseline, '/app');
   assert.deepEqual(result.approved.map((item) => item.path), ['output/solution.py']);

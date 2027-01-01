@@ -177,5 +177,13 @@ export async function discoverWorkspace(session, snapshot, config) {
 export async function readTaskFile(session, path, config, ocrBudget) {
   const { buffer, size, truncated } = await session.readFile(path);
   const parsed = await extractFileContent(path, buffer, { maxChars: config.maxFileContextChars * 2, enableOcr: config.enableOcr, ocrBudget });
-  return { ...parsed, size, truncated };
+  const transportTruncated = Boolean(truncated);
+  const extractionTruncated = Boolean(parsed.truncated);
+  return {
+    ...parsed,
+    size,
+    transportTruncated,
+    extractionTruncated,
+    truncated: transportTruncated || extractionTruncated,
+  };
 }
