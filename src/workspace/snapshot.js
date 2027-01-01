@@ -176,7 +176,7 @@ function hasPathSpecificModifyIntent(instruction, path) {
       if (!containsExactPath(normalizeEvidenceText(clause), path)) return false;
       const verbs = '\\b(modify|edit|update|revise|overwrite|replace|amend|change)\\b';
       if (!new RegExp(verbs, 'i').test(clause)) return false;
-      const negation = '\\b(?:do not|don\\x27t|must not|never)\\s+(?:modify|edit|update|revise|overwrite|replace|amend|change)\\b';
+      const negation = '\\b(?:do not|don\\x27t|must not|should not|never)\\s+(?:modify|edit|update|revise|overwrite|replace|amend|change)\\b';
       return !new RegExp(negation, 'i').test(clause);
     });
 }

@@ -301,6 +301,19 @@ test('task plan rejects an explicitly prohibited modification', () => {
   assert.equal(result.rejected.length, 1);
 });
 
+test('task plan rejects a modification described as should not', () => {
+  const baseline = { map: new Map([['report.txt', { hash: hashA, size: 20, kind: 'file' }]]) };
+  const evidence = 'The report.txt contains the approved calculation summary.';
+  const result = validatePlan({
+    deliverables: [{ path: 'report.txt', action: 'modify', evidence }],
+  }, 'You should not modify report.txt.', [
+    { path: 'spec.txt', text: evidence },
+  ], baseline, '/app');
+
+  assert.equal(result.approved.length, 0);
+  assert.equal(result.rejected.length, 1);
+});
+
 test('task plan rejects an explicitly prohibited deletion', () => {
   const baseline = { map: new Map([['report.txt', { hash: hashA, size: 20, kind: 'file' }]]) };
   const evidence = 'The report.txt contains the approved calculation summary.';
