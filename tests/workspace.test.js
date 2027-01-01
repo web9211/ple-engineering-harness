@@ -301,6 +301,32 @@ test('task plan rejects an explicitly prohibited modification', () => {
   assert.equal(result.rejected.length, 1);
 });
 
+test('task plan rejects an explicitly prohibited deletion', () => {
+  const baseline = { map: new Map([['report.txt', { hash: hashA, size: 20, kind: 'file' }]]) };
+  const evidence = 'The report.txt contains the approved calculation summary.';
+  const result = validatePlan({
+    deliverables: [{ path: 'report.txt', action: 'delete', evidence }],
+  }, 'Do not delete report.txt.', [
+    { path: 'spec.txt', text: evidence },
+  ], baseline, '/app');
+
+  assert.equal(result.approved.length, 0);
+  assert.equal(result.rejected.length, 1);
+});
+
+test('task plan accepts an explicitly authorized deletion', () => {
+  const baseline = { map: new Map([['report.txt', { hash: hashA, size: 20, kind: 'file' }]]) };
+  const evidence = 'The report.txt contains the obsolete calculation summary.';
+  const result = validatePlan({
+    deliverables: [{ path: 'report.txt', action: 'delete', evidence }],
+  }, 'Delete report.txt because it is obsolete.', [
+    { path: 'spec.txt', text: evidence },
+  ], baseline, '/app');
+
+  assert.equal(result.approved.length, 1);
+  assert.equal(result.rejected.length, 0);
+});
+
 test('task plans normalize Markdown evidence and ignore filename extensions', () => {
   const baseline = { map: new Map([['output/solution.py', { hash: hashA, size: 12, kind: 'file' }]]) };
   const instruction = 'Update **output/solution.py** to be one self-contained Python script that builds the model with ifcopenshell. The final report must be saved as report.xlsx.';

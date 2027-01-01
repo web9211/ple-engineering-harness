@@ -184,10 +184,15 @@ function hasPathSpecificModifyIntent(instruction, path) {
 function hasPathSpecificDeleteIntent(instruction, path) {
   return String(instruction || '')
     .split(/[\n!?;]+|\.\s+/)
-    .some((clause) =>
-      containsExactPath(clause, path)
-      && /\b(delete|remove|discard|replace|overwrite)\b/i.test(clause)
-    );
+    .some((clause) => {
+      if (!containsExactPath(normalizeEvidenceText(clause), path)) return false;
+
+      const verbs = '\\b(delete|remove|discard|replace|overwrite)\\b';
+      if (!new RegExp(verbs, 'i').test(clause)) return false;
+
+      const negation = '\\b(?:do not|don\\x27t|must not|should not|never)\\s+(?:delete|remove|discard|replace|overwrite)\\b';
+      return !new RegExp(negation, 'i').test(clause);
+    });
 }
 
 export function validatePlan(plan, instruction, parsedFiles, baseline, workdir) {
