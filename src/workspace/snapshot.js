@@ -174,9 +174,9 @@ function hasPathSpecificModifyIntent(instruction, path) {
     .split(/[\n!?;]+|\.\s+/)
     .some((clause) => {
       if (!containsExactPath(normalizeEvidenceText(clause), path)) return false;
-      const verbs = '\\b(modify|edit|update|revise|overwrite|replace|amend|change)\\b';
+      const verbs = '\\b(modify|modifying|edit|editing|update|updating|revise|revising|overwrite|overwriting|replace|replacing|amend|amending|change|changing)\\b';
       if (!new RegExp(verbs, 'i').test(clause)) return false;
-      const negation = '\\b(?:do not|don\\x27t|must not|should not|never)\\s+(?:modify|edit|update|revise|overwrite|replace|amend|change)\\b';
+      const negation = '\\b(?:do not|don\\x27t|must not|should not|never)\\s+(?:modify|modifying|edit|editing|update|updating|revise|revising|overwrite|overwriting|replace|replacing|amend|amending|change|changing)\\b|\\b(?:avoid|avoids|avoided|avoiding)\\s+(?:modify|modifying|edit|editing|update|updating|revise|revising|overwrite|overwriting|replace|replacing|amend|amending|change|changing)\\b|\\brefrain(?:s|ed|ing)?\\s+from\\s+(?:modify|modifying|edit|editing|update|updating|revise|revising|overwrite|overwriting|replace|replacing|amend|amending|change|changing)\\b';
       return !new RegExp(negation, 'i').test(clause);
     });
 }
@@ -187,10 +187,10 @@ function hasPathSpecificDeleteIntent(instruction, path) {
     .some((clause) => {
       if (!containsExactPath(normalizeEvidenceText(clause), path)) return false;
 
-      const verbs = '\\b(delete|remove|discard|replace|overwrite)\\b';
+      const verbs = '\\b(delete|deleting|remove|removing|discard|discarding|replace|replacing|overwrite|overwriting)\\b';
       if (!new RegExp(verbs, 'i').test(clause)) return false;
 
-      const negation = '\\b(?:do not|don\\x27t|must not|should not|never)\\s+(?:delete|remove|discard|replace|overwrite)\\b';
+      const negation = '\\b(?:do not|don\\x27t|must not|should not|never)\\s+(?:delete|deleting|remove|removing|discard|discarding|replace|replacing|overwrite|overwriting)\\b|\\b(?:avoid|avoids|avoided|avoiding)\\s+(?:delete|deleting|remove|removing|discard|discarding|replace|replacing|overwrite|overwriting)\\b|\\brefrain(?:s|ed|ing)?\\s+from\\s+(?:delete|deleting|remove|removing|discard|discarding|replace|replacing|overwrite|overwriting)\\b';
       return !new RegExp(negation, 'i').test(clause);
     });
 }

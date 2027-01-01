@@ -288,6 +288,32 @@ test('task plan does not authorize modification from a source-file path mention 
   assert.equal(result.rejected.length, 1);
 });
 
+test('task plan rejects an avoided modification', () => {
+  const baseline = { map: new Map([['report.txt', { hash: hashA, size: 20, kind: 'file' }]]) };
+  const evidence = 'The report.txt contains the approved calculation summary.';
+  const result = validatePlan({
+    deliverables: [{ path: 'report.txt', action: 'modify', evidence }],
+  }, 'Avoid modifying report.txt.', [
+    { path: 'spec.txt', text: evidence },
+  ], baseline, '/app');
+
+  assert.equal(result.approved.length, 0);
+  assert.equal(result.rejected.length, 1);
+});
+
+test('task plan rejects a deletion it is told to refrain from', () => {
+  const baseline = { map: new Map([['report.txt', { hash: hashA, size: 20, kind: 'file' }]]) };
+  const evidence = 'The report.txt contains the approved calculation summary.';
+  const result = validatePlan({
+    deliverables: [{ path: 'report.txt', action: 'delete', evidence }],
+  }, 'Refrain from deleting report.txt.', [
+    { path: 'spec.txt', text: evidence },
+  ], baseline, '/app');
+
+  assert.equal(result.approved.length, 0);
+  assert.equal(result.rejected.length, 1);
+});
+
 test('task plan rejects an explicitly prohibited modification', () => {
   const baseline = { map: new Map([['report.txt', { hash: hashA, size: 20, kind: 'file' }]]) };
   const evidence = 'The report.txt contains the approved calculation summary.';
