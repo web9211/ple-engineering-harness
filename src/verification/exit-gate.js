@@ -45,12 +45,12 @@ function authorizedList(allowedEntries) {
   );
 }
 
-async function readOutputs(session, allowedEntries, config, ocrBudget) {
+async function readOutputs(session, allowedEntries, config, ocrBudget, discovery) {
   const outputs = [];
   for (const item of allowedEntries) {
     if (item.action === 'delete') continue;
     try {
-      const output = await readTaskFile(session, item.path, config, ocrBudget);
+      const output = await readTaskFile(session, item.path, config, ocrBudget, discovery);
       outputs.push(output);
     } catch (error) {
       outputs.push({ path: item.path, size: 0, text: '', parseError: error.message, missing: true });
@@ -76,7 +76,7 @@ async function runPass1(ctx) {
       issues.push('Required planned action was not performed: ' + item.action + ' ' + item.path + '.');
     }
   }
-  const outputs = await readOutputs(ctx.session, ctx.allowedEntries, ctx.config, ctx.discovery.ocrBudget);
+  const outputs = await readOutputs(ctx.session, ctx.allowedEntries, ctx.config, ctx.discovery.ocrBudget, ctx.discovery);
   const optionalNotes = [];
   for (const output of outputs) {
     const optional = ctx.allowedEntries.some(
@@ -122,7 +122,7 @@ async function runPass2(ctx, outputs) {
   const revisionAudit = [];
   for (const file of ctx.discovery.revisionFiles.slice(0, 12)) {
     try {
-      const latest = await readTaskFile(ctx.session, file.path, ctx.config, ctx.discovery.ocrBudget);
+      const latest = await readTaskFile(ctx.session, file.path, ctx.config, ctx.discovery.ocrBudget, ctx.discovery);
       revisionAudit.push({
         path: file.path,
         text: latest.text.slice(0, 9000),
@@ -138,7 +138,7 @@ async function runPass2(ctx, outputs) {
 
 async function runPass3(ctx) {
   const physics = await runPhysicsChecks(ctx.session, ctx.config, ctx.session.task.instruction, ctx.discovery.parsedFiles, ctx.allowedEntries, ctx.baseline, ctx.agent?.physicsCheckPlan || null);
-  const outputs = await readOutputs(ctx.session, ctx.allowedEntries, ctx.config, ctx.discovery.ocrBudget);
+  const outputs = await readOutputs(ctx.session, ctx.allowedEntries, ctx.config, ctx.discovery.ocrBudget, ctx.discovery);
   const warnings = [];
   for (const output of outputs) warnings.push(...inspectTextForEngineeringWarnings(output.text).map((w) => `${output.path}: ${w}`));
   const needsNumericalVerification = /stress|factor of safety|safety factor|voltage drop|flow rate|pressure drop|load combination|yield strength|deflection limit|torque limit|buckling|bearing (?:stress|capacity|pressure)|thermal limit|temperature limit|head loss|pump head|displacement limit|vibration limit|strain limit|fatigue (?:life|limit|strength)|weld (?:strength|stress)|power limit|current limit/i.test(ctx.session.task.instruction);
@@ -175,11 +175,11 @@ export function normalizeReviewEntries(items, limit) {
 }
 
 async function reviewDeliverables(ctx) {
-  const outputs = await readOutputs(ctx.session, ctx.allowedEntries, ctx.config, ctx.discovery.ocrBudget);
+  const outputs = await readOutputs(ctx.session, ctx.allowedEntries, ctx.config, ctx.discovery.ocrBudget, ctx.discovery);
   const latestRevisionSources = [];
   for (const candidate of ctx.discovery.revisionFiles.slice(0, 12)) {
     try {
-      const latest = await readTaskFile(ctx.session, candidate.path, ctx.config, ctx.discovery.ocrBudget);
+      const latest = await readTaskFile(ctx.session, candidate.path, ctx.config, ctx.discovery.ocrBudget, ctx.discovery);
       latestRevisionSources.push({
         path: candidate.path,
         text: latest.text,
@@ -261,7 +261,7 @@ export async function runExitGate(ctx) {
   };
 
   const pass1 = await runPass1(ctx); reports.push(pass1); await repair(pass1, 'PASS 1 — Snapshot & File/Schema Integrity');
-  const pass2 = await runPass2(ctx, await readOutputs(ctx.session, ctx.allowedEntries, ctx.config, ctx.discovery.ocrBudget)); reports.push(pass2); await repair(pass2, 'PASS 2 — Syntax, Formula & Revision Cross-Check');
+  const pass2 = await runPass2(ctx, await readOutputs(ctx.session, ctx.allowedEntries, ctx.config, ctx.discovery.ocrBudget, ctx.discovery)); reports.push(pass2); await repair(pass2, 'PASS 2 — Syntax, Formula & Revision Cross-Check');
   const pass3 = await runPass3(ctx); reports.push(pass3); await repair(pass3, 'PASS 3 — Physics & Design Quality');
 
   let review = { status: 'UNSURE', issues: ['Review not run.'], evidence: [], completeness: [] };

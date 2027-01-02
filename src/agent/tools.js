@@ -1,7 +1,17 @@
+import { extname } from 'node:path';
 import { assertNoSymlinkInWritePath } from '../workspace/path-safety.js';
 import { PLAN_TOOL } from './prompt.js';
 import { log } from '../utils/log.js';
 import { validateMcpArguments } from '../mcp/policy.js';
+
+const PARSER_EXTENSIONS = new Set([
+  '.pdf', '.xlsx', '.xls', '.xlsm', '.xlsb', '.docx', '.dxf',
+  '.ifc', '.step', '.stp', '.iges', '.igs', '.csv', '.tsv',
+  '.png', '.jpg', '.jpeg', '.webp', '.bmp', '.tif', '.tiff',
+]);
+const RASTER_IMAGE_EXTENSIONS = new Set([
+  '.png', '.jpg', '.jpeg', '.webp', '.bmp', '.tif', '.tiff',
+]);
 
 const PLAN_TOOL_DESCRIPTION = 'Add or update a deliverable authorization. Quote evidence from the exact task instruction or extracted source content.';
 const PLAN_TOOL_SCHEMA = {
@@ -228,20 +238,27 @@ export async function executeTool(name, args, context) {
   if (name === 'read_file') {
     const safePath = normalizeReadPath(args.path, session.workdir);
     const { buffer, size, truncated } = await session.readFile(safePath);
-    const ext = String(args.path).toLowerCase().split('.').pop();
-    if (['pdf', 'xlsx', 'xls', 'xlsm', 'docx', 'dxf', 'ifc', 'step', 'stp', 'iges', 'igs', 'png', 'jpg', 'jpeg', 'webp', 'csv', 'tsv'].includes(ext)) {
+    const ext = extname(safePath).toLowerCase();
+    if (PARSER_EXTENSIONS.has(ext)) {
+      if (typeof context.parseFile !== 'function') {
+        throw new Error(`Local parser unavailable for ${ext}; refusing to return raw bytes.`);
+      }
+
       const parsed = await context.parseFile(safePath, buffer);
       return {
         path: safePath,
         size,
+        kind: ext,
+        extraction_route: 'local-parser',
+        parser_kind: RASTER_IMAGE_EXTENSIONS.has(ext) ? 'raster-image' : 'document',
         truncated: Boolean(truncated || parsed.truncated),
-        text: parsed.text,
+        text: String(parsed.text ?? ''),
         structured: structuredPreview(parsed.structured),
         source_chars: parsed.source_chars,
         returned_chars: parsed.returned_chars,
         omitted_rows: parsed.omitted_rows,
         omitted_by_sheet: parsed.omitted_by_sheet,
-        parseError: parsed.parseError,
+        parseError: parsed.parseError || null,
       };
     }
     const text = buffer.toString('utf8');

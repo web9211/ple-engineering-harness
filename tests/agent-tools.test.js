@@ -222,3 +222,41 @@ test('read_file keeps multi-sheet Excel previews within the total character budg
   );
   assert.ok(!('cells' in result.structured.sheets.First));
 });
+
+
+test('read_file routes raster images through the local parser instead of returning bytes', async () => {
+  const image = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+  const context = createContext(image);
+  let parserCalls = 0;
+
+  context.parseFile = async (path, buffer) => {
+    parserCalls++;
+    assert.equal(path, 'input/A-101.png');
+    assert.deepEqual(buffer, image);
+    return {
+      text: 'LOCAL OCR RESULT: PLAN TITLE AND DIMENSION NOTES',
+      truncated: false,
+      source_chars: 48,
+      returned_chars: 48,
+      parseError: null,
+    };
+  };
+
+  const result = await executeTool('read_file', { path: 'input/A-101.png' }, context);
+
+  assert.equal(parserCalls, 1);
+  assert.equal(result.extraction_route, 'local-parser');
+  assert.equal(result.parser_kind, 'raster-image');
+  assert.equal(result.kind, '.png');
+  assert.match(result.text, /LOCAL OCR RESULT/);
+  assert.equal('content' in result, false);
+});
+
+test('read_file fails closed when the local image parser is unavailable', async () => {
+  const context = createContext(Buffer.from([0x89, 0x50, 0x4e, 0x47]));
+
+  await assert.rejects(
+    () => executeTool('read_file', { path: 'input/A-101.png' }, context),
+    /Local parser unavailable/
+  );
+});

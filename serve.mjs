@@ -43,6 +43,7 @@ async function handleTask(ws, task) {
     if (!model.configured) throw new Error('No model configured.');
 
     session.log('PLE engineering harness started: workspace discovery and baseline protection.');
+    session.log(`Image processing: local OCR ${config.enableOcr ? 'enabled' : 'disabled'}; remote vision ${config.visionProvider ? 'enabled' : 'disabled'}.`);
     baseline = await createBaseline(session);
     const discovery = await discoverWorkspace(session, baseline, config);
     const vision = await runVisionPipeline(session, discovery, config);

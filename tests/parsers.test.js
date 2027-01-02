@@ -183,6 +183,47 @@ test('OCR disabled mode does not initialize a worker', async () => {
   assert.match(result, /OCR disabled/);
 });
 
+test('OCR preprocesses images into oriented grayscale PNGs with a white background', async () => {
+  const image = await sharp(Buffer.from(
+    '<svg xmlns="http://www.w3.org/2000/svg" width="40" height="20">' +
+    '<rect x="0" y="0" width="20" height="20" fill="#303030"/>' +
+    '</svg>'
+  )).png().withMetadata({ orientation: 6 }).toBuffer();
+
+  let receivedByTesseract;
+  const result = await parseImage(image, true, {
+    createWorkerFn: async () => ({
+      async recognize(input) {
+        receivedByTesseract = input;
+        return { data: { text: 'preprocessed image' } };
+      },
+      async terminate() {},
+    }),
+  });
+
+  assert.match(result, /preprocessed image/);
+  assert.ok(Buffer.isBuffer(receivedByTesseract));
+
+  const metadata = await sharp(receivedByTesseract).metadata();
+  assert.equal(metadata.format, 'png');
+  assert.equal(metadata.width, 20);
+  assert.equal(metadata.height, 40);
+
+  const { data, info } = await sharp(receivedByTesseract)
+    .raw()
+    .toBuffer({ resolveWithObject: true });
+
+  assert.ok([1, 3, 4].includes(info.channels));
+  if (info.channels >= 3) {
+    for (let i = 0; i < data.length; i += info.channels) {
+      assert.equal(data[i], data[i + 1], 'red and green channels should match');
+      assert.equal(data[i + 1], data[i + 2], 'green and blue channels should match');
+    }
+  }
+  assert.ok(data.some((value) => value < 16), 'dark drawing content should remain visible');
+  assert.ok(data.some((value) => value > 240), 'transparent areas should be flattened to white');
+});
+
 test('OCR rejects oversized image dimensions before initializing Tesseract', async () => {
   const image = await sharp(Buffer.from(
     '<svg width="6000" height="5000"><rect width="6000" height="5000" fill="white"/></svg>'
@@ -240,4 +281,83 @@ test('OCR shared task budget prevents repeated image processing beyond its limit
   assert.match(second, /per-task limit of 1 images reached/);
   assert.equal(workerCreations, 1);
   assert.deepEqual(ocrBudget, { maxImages: 1, used: 1, skipped: 1 });
+});
+
+
+test('OCR returns located text and adaptively reads enlarged drawing regions', async () => {
+  const image = await sharp({
+    create: {
+      width: 900,
+      height: 600,
+      channels: 3,
+      background: '#ffffff',
+    },
+  }).png().toBuffer();
+
+  let recognizeCalls = 0;
+  const modes = [];
+  let terminated = false;
+
+  const result = await parseImage(image, true, {
+    timeoutMs: 5000,
+
+    createWorkerFn: async () => ({
+      async setParameters(parameters) {
+        modes.push(parameters.tessedit_pageseg_mode);
+      },
+
+      async recognize(_input, _options, output) {
+        recognizeCalls++;
+        assert.equal(output.blocks, true);
+
+        const text = recognizeCalls === 1
+          ? 'FULL SHEET TITLE'
+          : 'DIMENSION 2500 MM';
+
+        const bbox = {
+          x0: 20,
+          y0: 30,
+          x1: 220,
+          y1: 55,
+        };
+
+        return {
+          data: {
+            text,
+            confidence: recognizeCalls === 1 ? 55 : 88,
+            blocks: [{
+              paragraphs: [{
+                lines: [{
+                  text,
+                  confidence: 88,
+                  bbox,
+                  words: [{
+                    text,
+                    confidence: 88,
+                    bbox,
+                  }],
+                }],
+              }],
+            }],
+          },
+        };
+      },
+
+      async terminate() {
+        terminated = true;
+      },
+    }),
+  });
+
+  assert.equal(recognizeCalls, 5);
+  assert.ok(modes.includes('3'));
+  assert.ok(modes.includes('11'));
+  assert.equal(terminated, true);
+
+  assert.match(result, /FULL-PAGE OCR TEXT/);
+  assert.match(result, /ENLARGED REGION OCR TEXT/);
+  assert.match(result, /DIMENSION 2500 MM/);
+  assert.match(result, /SPATIAL OCR LINES/);
+  assert.match(result, /confidence=88.0%/);
+  assert.match(result, /20,30-220,55/);
 });

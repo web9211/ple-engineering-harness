@@ -2,6 +2,10 @@ import { extname, basename } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { log } from '../utils/log.js';
 import sharp from 'sharp';
+const RASTER_IMAGE_ERROR_EXTENSIONS = new Set([
+  '.png', '.jpg', '.jpeg', '.webp', '.bmp', '.tif', '.tiff',
+]);
+
 
 function clip(text, maxChars = 12000) {
   const value = String(text || '').replace(/\u0000/g, '').trim();
@@ -256,6 +260,69 @@ async function parseStep(buffer) {
   ].join('\n');
 }
 
+function flattenOcrBlocks(blocks, transform = {}) {
+  const { left = 0, top = 0, scaleX = 1, scaleY = 1 } = transform;
+  const rows = [];
+
+  for (const block of Array.isArray(blocks) ? blocks : []) {
+    for (const paragraph of block.paragraphs || []) {
+      for (const line of paragraph.lines || []) {
+        const words = Array.isArray(line.words) ? line.words : [];
+        const text = String(
+          line.text || words.map((word) => word.text || '').join(' ')
+        ).trim();
+
+        if (!text) continue;
+
+        const boxes = words.map((word) => word.bbox).filter((box) =>
+          box && ['x0', 'y0', 'x1', 'y1'].every(
+            (key) => Number.isFinite(Number(box[key]))
+          )
+        );
+
+        let box = line.bbox;
+
+        if (!box && boxes.length) {
+          box = {
+            x0: Math.min(...boxes.map((item) => Number(item.x0))),
+            y0: Math.min(...boxes.map((item) => Number(item.y0))),
+            x1: Math.max(...boxes.map((item) => Number(item.x1))),
+            y1: Math.max(...boxes.map((item) => Number(item.y1))),
+          };
+        }
+
+        const wordConfidences = words
+          .map((word) => Number(word.confidence))
+          .filter(Number.isFinite);
+
+        const confidence =
+          line.confidence != null && Number.isFinite(Number(line.confidence))
+            ? Number(line.confidence)
+            : (wordConfidences.length
+                ? wordConfidences.reduce((sum, value) => sum + value, 0) /
+                  wordConfidences.length
+                : null);
+
+        const bbox =
+          box && ['x0', 'y0', 'x1', 'y1'].every(
+            (key) => Number.isFinite(Number(box[key]))
+          )
+            ? {
+                x0: Math.round(left + Number(box.x0) / scaleX),
+                y0: Math.round(top + Number(box.y0) / scaleY),
+                x1: Math.round(left + Number(box.x1) / scaleX),
+                y1: Math.round(top + Number(box.y1) / scaleY),
+              }
+            : null;
+
+        rows.push({ text, confidence, bbox });
+      }
+    }
+  }
+
+  return rows;
+}
+
 export async function parseImage(buffer, enabled, {
   createWorkerFn,
   timeoutMs = 45000,
@@ -299,6 +366,18 @@ export async function parseImage(buffer, enabled, {
     ocrBudget.used += 1;
   }
 
+  // Prepare a consistent OCR image without reducing its source resolution.
+  // Auto-orient from EXIF, remove transparency against white, and improve
+  // monochrome text/line contrast before passing the image to Tesseract.
+  const ocrBuffer = await sharp(buffer, { limitInputPixels: MAX_IMAGE_PIXELS })
+    .rotate()
+    .flatten({ background: '#ffffff' })
+    .greyscale()
+    .normalize({ lower: 1, upper: 99 })
+    .sharpen()
+    .png({ compressionLevel: 6 })
+    .toBuffer();
+
   let worker;
   let timedOut = false;
   let timer;
@@ -329,8 +408,146 @@ export async function parseImage(buffer, enabled, {
 
   try {
     const activeWorker = await Promise.race([workerPromise, timeout]);
-    const result = await Promise.race([activeWorker.recognize(buffer), timeout]);
-    return result.data?.text || '';
+    if (typeof activeWorker.setParameters === 'function') {
+      await Promise.race([
+        activeWorker.setParameters({
+          tessedit_pageseg_mode: '3',
+          preserve_interword_spaces: '1',
+          user_defined_dpi: '300',
+        }),
+        timeout,
+      ]);
+    }
+
+    const imageMeta = await sharp(ocrBuffer).metadata();
+    const width = Number(imageMeta.width);
+    const height = Number(imageMeta.height);
+    if (!width || !height) throw new Error('OCR preprocessing produced invalid image dimensions.');
+
+    const pageResult = await Promise.race([
+      activeWorker.recognize(ocrBuffer, {}, { blocks: true }),
+      timeout,
+    ]);
+
+    const pageText = String(pageResult.data?.text || '').trim();
+    const pageConfidence = Number.isFinite(Number(pageResult.data?.confidence))
+      ? Number(pageResult.data.confidence)
+      : null;
+
+    const locatedLines = flattenOcrBlocks(pageResult.data?.blocks);
+    const regionTexts = [];
+    let regionsProcessed = 0;
+
+    const needsRegions = width * height >= 500000 &&
+      (pageText.length < 2400 || (pageConfidence != null && pageConfidence < 82));
+
+    if (needsRegions) {
+      if (typeof activeWorker.setParameters === 'function') {
+        await Promise.race([
+          activeWorker.setParameters({
+            tessedit_pageseg_mode: '11',
+            preserve_interword_spaces: '1',
+            user_defined_dpi: '300',
+          }),
+          timeout,
+        ]);
+      }
+
+      const midX = Math.floor(width / 2);
+      const midY = Math.floor(height / 2);
+      const overlapX = Math.max(8, Math.round(width * 0.03));
+      const overlapY = Math.max(8, Math.round(height * 0.03));
+      const rightLeft = Math.max(0, midX - overlapX);
+      const bottomTop = Math.max(0, midY - overlapY);
+      const leftWidth = Math.min(width, midX + overlapX);
+      const topHeight = Math.min(height, midY + overlapY);
+
+      const regions = [
+        { left: 0, top: 0, width: leftWidth, height: topHeight },
+        { left: rightLeft, top: 0, width: width - rightLeft, height: topHeight },
+        { left: 0, top: bottomTop, width: leftWidth, height: height - bottomTop },
+        { left: rightLeft, top: bottomTop, width: width - rightLeft, height: height - bottomTop },
+      ];
+
+      for (let index = 0; index < regions.length; index++) {
+        const region = regions[index];
+        if (region.width < 1 || region.height < 1) continue;
+
+        const outputWidth = Math.min(2800, Math.round(region.width * 1.8));
+        const outputHeight = Math.min(2800, Math.round(region.height * 1.8));
+
+        const enlarged = await sharp(ocrBuffer)
+          .extract(region)
+          .resize({ width: outputWidth, height: outputHeight, fit: 'fill' })
+          .png({ compressionLevel: 6 })
+          .toBuffer();
+
+        const regionResult = await Promise.race([
+          activeWorker.recognize(enlarged, {}, { blocks: true }),
+          timeout,
+        ]);
+
+        regionsProcessed++;
+        const regionText = String(regionResult.data?.text || '').trim();
+
+        if (regionText) {
+          regionTexts.push(
+            `Region ${index + 1} at x=${region.left}, y=${region.top}, ${region.width}×${region.height}px:\n${regionText}`
+          );
+        }
+
+        locatedLines.push(...flattenOcrBlocks(regionResult.data?.blocks, {
+          left: region.left,
+          top: region.top,
+          scaleX: outputWidth / region.width,
+          scaleY: outputHeight / region.height,
+        }));
+      }
+    }
+
+    const seen = new Set();
+    const orderedLines = locatedLines
+      .sort((a, b) =>
+        (a.bbox?.y0 ?? 0) - (b.bbox?.y0 ?? 0) ||
+        (a.bbox?.x0 ?? 0) - (b.bbox?.x0 ?? 0)
+      )
+      .filter((line) => {
+        const normalized = line.text.toLowerCase().replace(/\s+/g, ' ').trim();
+        const x = line.bbox ? Math.round(line.bbox.x0 / 40) : 0;
+        const y = line.bbox ? Math.round(line.bbox.y0 / 30) : 0;
+        const key = `${normalized}|${x}|${y}`;
+
+        if (seen.has(key)) return false;
+        seen.add(key);
+        return true;
+      });
+
+    const layoutText = orderedLines.slice(0, 320).map((line) => {
+      const box = line.bbox
+        ? `${line.bbox.x0},${line.bbox.y0}-${line.bbox.x1},${line.bbox.y1}`
+        : 'position unavailable';
+
+      const confidence = line.confidence == null
+        ? 'unknown'
+        : Number(line.confidence).toFixed(1);
+
+      return `${box} | confidence=${confidence}% | ${line.text}`;
+    });
+
+    return [
+      `[LOCAL OCR: ${width}×${height}px; page confidence=${pageConfidence == null ? 'unknown' : pageConfidence.toFixed(1)}%; enlarged regions=${regionsProcessed}]`,
+      pageText ? `FULL-PAGE OCR TEXT:\n${pageText}` : '',
+      regionTexts.length
+        ? `ENLARGED REGION OCR TEXT:\n${regionTexts.join('\n\n')}`
+        : '',
+      layoutText.length
+        ? `SPATIAL OCR LINES (coordinates are pixels on the auto-oriented page; x0,y0-x1,y1; confidence 0-100):\n${layoutText.join('\n')}`
+        : '',
+      !pageText && !regionTexts.length
+        ? '[No legible text detected. Treat the drawing as unparsed; do not infer dimensions or geometry.]'
+        : '',
+      '[OCR observations are unverified text extraction, not approved engineering measurements.]',
+    ].filter(Boolean).join('\n\n');
   } finally {
     clearTimeout(timer);
     if (worker && !timedOut) await worker.terminate();
@@ -393,8 +610,12 @@ export async function extractFileContent(path, buffer, { maxChars = 12000, enabl
   } catch (error) {
     output.parseError = error.message;
     log.warn('File parser failed; file remains available to the agent through task tools', { extension: ext, error_type: error?.name || 'Error' });
-    const printable = buffer.toString('latin1').replace(/[^\x20-\x7e\r\n\t]/g, ' ');
-    output.text = `[Parser error: ${error.message}]\n[Printable preview]\n${printable.slice(0, 1500)}`;
+    if (RASTER_IMAGE_ERROR_EXTENSIONS.has(ext)) {
+      output.text = `[Image parser failed: ${error.message}]\n[Binary raster bytes omitted.]`;
+    } else {
+      const printable = buffer.toString('latin1').replace(/[^\x20-\x7e\r\n\t]/g, ' ');
+      output.text = `[Parser error: ${error.message}]\n[Printable preview]\n${printable.slice(0, 1500)}`;
+    }
   }
   output.extraction_truncated = output.extraction_truncated || /\[TRUNCATED:/.test(output.text);
   const clipped = clip(output.text, maxChars);

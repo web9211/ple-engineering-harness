@@ -1,12 +1,17 @@
 import { basename, extname } from 'node:path';
 import { extractFileContent } from '../parsers/index.js';
 import { log } from '../utils/log.js';
+import { hashBuffer } from './snapshot.js';
 
 const TEXT_EXTENSIONS = new Set([
   '.pdf', '.xlsx', '.xls', '.xlsm', '.xlsb', '.docx', '.dxf', '.ifc', '.step', '.stp', '.iges', '.igs',
   '.txt', '.md', '.log', '.yaml', '.yml', '.json', '.xml', '.html', '.htm', '.csv', '.tsv',
   '.png', '.jpg', '.jpeg', '.webp', '.bmp', '.tif', '.tiff',
 ]);
+const RASTER_IMAGE_EXTENSIONS = new Set([
+  '.png', '.jpg', '.jpeg', '.webp', '.bmp', '.tif', '.tiff',
+]);
+
 const REVISION_HINT = /final|rev(?:ision)?[\s._-]*[a-z0-9]+|errata|addendum|amendment|supersed|issued|latest|change[\s._-]*notice/i;
 const MAX_DISCOVERY_FILES = 200;
 const MAX_DISCOVERY_BYTES = 100 * 1024 * 1024;
@@ -67,6 +72,7 @@ export async function discoverWorkspace(session, snapshot, config) {
   let skippedByByteLimit = 0;
   let skippedByFileSize = 0;
   const ocrBudget = { maxImages: 12, used: 0, skipped: 0 };
+  const parsedImageCache = new Map();
 
   for (const file of ordered) {
     if (!TEXT_EXTENSIONS.has(file.ext)) continue;
@@ -93,7 +99,9 @@ export async function discoverWorkspace(session, snapshot, config) {
     try {
       const { buffer, truncated } = await session.readFile(file.path);
       const parsed = await extractFileContent(file.path, buffer, {
-        maxChars: config.maxFileContextChars,
+        maxChars: RASTER_IMAGE_EXTENSIONS.has(file.ext)
+          ? config.maxFileContextChars * 2
+          : config.maxFileContextChars,
         enableOcr: config.enableOcr,
         ocrBudget,
       });
@@ -101,6 +109,17 @@ export async function discoverWorkspace(session, snapshot, config) {
         parsed.truncated = true;
         parsed.parseError = parsed.parseError || 'File read was truncated by the task protocol limit.';
       }
+      if (RASTER_IMAGE_EXTENSIONS.has(file.ext)) {
+        parsed.source_hash = hashBuffer(buffer);
+
+        if (!truncated && !parsed.truncated) {
+          parsedImageCache.set(file.path, {
+            source_hash: parsed.source_hash,
+            parsed,
+          });
+        }
+      }
+
       parsedFiles.push(parsed);
       if (parsed.parseError) parseErrors.push({ path: file.path, error: parsed.parseError });
     } catch (error) {
@@ -159,6 +178,7 @@ export async function discoverWorkspace(session, snapshot, config) {
   return {
     files,
     parsedFiles,
+    parsedImageCache,
     parseErrors,
     revisionFiles,
     ocrBudget,
@@ -174,11 +194,84 @@ export async function discoverWorkspace(session, snapshot, config) {
   };
 }
 
-export async function readTaskFile(session, path, config, ocrBudget) {
+export async function readTaskFile(
+  session,
+  path,
+  config,
+  ocrBudget,
+  discovery = null
+) {
   const { buffer, size, truncated } = await session.readFile(path);
-  const parsed = await extractFileContent(path, buffer, { maxChars: config.maxFileContextChars * 2, enableOcr: config.enableOcr, ocrBudget });
+  const ext = extname(path).toLowerCase();
+  const isRaster = RASTER_IMAGE_EXTENSIONS.has(ext);
+  const sourceHash = isRaster ? hashBuffer(buffer) : null;
+
+  if (isRaster && !truncated && discovery) {
+    const cached = discovery.parsedImageCache?.get(path);
+
+    if (
+      cached?.source_hash === sourceHash &&
+      cached.parsed &&
+      !cached.parsed.truncated
+    ) {
+      return {
+        ...cached.parsed,
+        size,
+        transportTruncated: false,
+        extractionTruncated: false,
+        truncated: false,
+        reused_image_parse: true,
+      };
+    }
+
+    const discovered = (discovery.parsedFiles || []).find(
+      item =>
+        item.path === path &&
+        item.source_hash === sourceHash &&
+        !item.truncated
+    );
+
+    if (discovered) {
+      if (!(discovery.parsedImageCache instanceof Map)) {
+        discovery.parsedImageCache = new Map();
+      }
+
+      discovery.parsedImageCache.set(path, {
+        source_hash: sourceHash,
+        parsed: discovered,
+      });
+
+      return {
+        ...discovered,
+        size,
+        transportTruncated: false,
+        extractionTruncated: false,
+        truncated: false,
+        reused_image_parse: true,
+      };
+    }
+  }
+
+  const parsed = await extractFileContent(path, buffer, {
+    maxChars: config.maxFileContextChars * 2,
+    enableOcr: config.enableOcr,
+    ocrBudget,
+  });
+
+  if (isRaster && !truncated && !parsed.truncated && discovery) {
+    if (!(discovery.parsedImageCache instanceof Map)) {
+      discovery.parsedImageCache = new Map();
+    }
+
+    discovery.parsedImageCache.set(path, {
+      source_hash: sourceHash,
+      parsed,
+    });
+  }
+
   const transportTruncated = Boolean(truncated);
   const extractionTruncated = Boolean(parsed.truncated);
+
   return {
     ...parsed,
     size,

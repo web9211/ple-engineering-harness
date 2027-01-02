@@ -23,7 +23,7 @@ export function getConfig() {
     modelTimeoutMs: num('MODEL_TIMEOUT_MS', 1740000, 30000, 1800000),
     enableOcr: process.env.ENABLE_OCR === '1',
     visionTimeoutMs: num('VISION_TIMEOUT_MS', 120000, 15000, 180000),
-    visionProvider: process.env.GROQ_API_KEY ? {
+    visionProvider: process.env.ENABLE_REMOTE_VISION === '1' && process.env.GROQ_API_KEY ? {
       name: 'groq-vision',
       baseUrl: process.env.GROQ_BASE_URL || 'https://api.groq.com/openai/v1',
       apiKey: process.env.GROQ_API_KEY,

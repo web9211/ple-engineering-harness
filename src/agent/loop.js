@@ -1,8 +1,13 @@
+import { extname } from 'node:path';
 import { SYSTEM_PROMPT, PLAN_TOOL, buildTaskPrompt } from './prompt.js';
 import { buildTools, buildPlanningTools, executeTool, toolResultMessage } from './tools.js';
-import { validatePlan } from '../workspace/snapshot.js';
+import { hashBuffer, validatePlan } from '../workspace/snapshot.js';
 import { extractFileContent } from '../parsers/index.js';
 import { log } from '../utils/log.js';
+
+const RASTER_IMAGE_EXTENSIONS = new Set([
+  '.png', '.jpg', '.jpeg', '.webp', '.bmp', '.tif', '.tiff',
+]);
 
 function safeToolErrorDetail(error) {
   return String(error?.message || error || 'Unknown tool error')
@@ -175,11 +180,59 @@ export class AgentLoop {
   }
 
   async parseFile(path, buffer) {
-    return await extractFileContent(path, buffer, {
+    const ext = extname(path).toLowerCase();
+    const isRaster = RASTER_IMAGE_EXTENSIONS.has(ext);
+    const sourceHash = isRaster ? hashBuffer(buffer) : null;
+
+    if (isRaster) {
+      const shared = this.discovery.parsedImageCache;
+      const cached = shared?.get(path);
+
+      if (
+        cached?.source_hash === sourceHash &&
+        cached.parsed &&
+        !cached.parsed.truncated
+      ) {
+        return { ...cached.parsed, reused_discovery: true };
+      }
+
+      const discovered = (this.discovery.parsedFiles || []).find(
+        item =>
+          item.path === path &&
+          item.source_hash === sourceHash &&
+          !item.truncated
+      );
+
+      if (discovered) {
+        if (shared instanceof Map) {
+          shared.set(path, {
+            source_hash: sourceHash,
+            parsed: discovered,
+          });
+        }
+
+        return { ...discovered, reused_discovery: true };
+      }
+    }
+
+    const parsed = await extractFileContent(path, buffer, {
       maxChars: this.config.maxFileContextChars * 2,
       enableOcr: this.config.enableOcr,
       ocrBudget: this.discovery.ocrBudget,
     });
+
+    if (isRaster && !parsed.truncated) {
+      if (!(this.discovery.parsedImageCache instanceof Map)) {
+        this.discovery.parsedImageCache = new Map();
+      }
+
+      this.discovery.parsedImageCache.set(path, {
+        source_hash: sourceHash,
+        parsed,
+      });
+    }
+
+    return parsed;
   }
 
   async #callTools(message, { allowPlanOnly = false } = {}) {
